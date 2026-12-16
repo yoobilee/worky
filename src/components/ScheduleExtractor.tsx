@@ -1,153 +1,250 @@
 "use client";
 
-
-import HelpButton from "./HelpButton";
-import { useState, useEffect, useRef } from "react";
-import { trackUsage } from "@/lib/usageStats";
-import { parseKoreanDate } from "@/lib/calendarStorage";
-import { createClient } from "@/lib/supabase/client";
-import { addEvent } from "@/lib/db/calendar";
+import { Fragment, useEffect, useRef, useState } from "react";
 import {
-  IconCalendarEvent,
-  IconClock,
-  IconMapPin,
-  IconNotes,
-  IconCopy,
-  IconCheck,
-  IconCalendarPlus,
+  IconAlertCircle, IconCalendarEvent, IconCalendarPlus, IconCheck,
+  IconCopy, IconFileText, IconMapPin,
 } from "@tabler/icons-react";
+import { useToast } from "@/contexts/ToastContext";
+import { saveSchedule, type ScheduleAttempt } from "@/lib/db/schedule";
 import { useLocale } from "@/lib/i18n/LocaleContext";
 import { tFormat } from "@/lib/i18n/translations";
-import type { TranslationKey } from "@/lib/i18n/translations";
+import {
+  canSave, extractionContext, parseSchedules, validDate,
+  type DateEvidence, type Schedule,
+} from "@/lib/scheduleExtraction";
+import { createClient } from "@/lib/supabase/client";
+import { trackUsage } from "@/lib/usageStats";
+import HelpButton from "./HelpButton";
 
-interface Schedule {
-  date: string;
-  time: string;
-  location: string;
-  content: string;
+const panel = "min-w-0 rounded-(--wk-radius) border border-(--wk-border) bg-(--wk-surface) p-4 sm:p-5";
+const field = "block mt-1.5 min-w-0 w-full rounded-(--wk-radius-sm) border border-(--wk-border) bg-(--wk-rail) px-3 py-2.5 text-sm font-normal text-(--wk-text) placeholder:text-(--wk-muted)";
+const action = "wk-action cursor-pointer disabled:cursor-not-allowed disabled:opacity-50";
+const highlight = "rounded bg-(--wk-accent-soft) text-(--wk-accent) font-semibold";
+const sourceStyle = "whitespace-pre-wrap leading-7 [overflow-wrap:anywhere]";
+
+interface Extraction {
+  source: string;
+  baseDate: string;
+  schedules: Schedule[];
 }
 
-function buildSystemPrompt(): string {
-  const now   = new Date();
-  const y     = now.getFullYear();
-  const m     = String(now.getMonth() + 1).padStart(2, "0");
-  const d     = String(now.getDate()).padStart(2, "0");
-  const iso   = `${y}-${m}-${d}`;
-  const dow   = ["일","월","화","수","목","금","토"][now.getDay()];
-
-  return `당신은 일정 추출 전문가입니다. 사용자가 붙여넣은 이메일, 공지, 메시지 텍스트에서 일정 정보를 모두 추출하세요.
-
-오늘 날짜: ${iso} (YYYY-MM-DD 형식)
-오늘 요일: ${dow}요일
-
-상대적 날짜 표현은 반드시 위 오늘 날짜를 기준으로 아래 규칙에 따라 실제 날짜(YYYY-MM-DD)로 변환해서 반환하세요.
-- "내일", "모레" 등은 오늘 날짜 기준으로 계산하세요.
-- "이번주"는 이번 주 월요일부터 일요일까지를 의미합니다.
-- "다음주"는 오늘 날짜 기준 다음 주 월요일부터 시작하는 주를 의미합니다. (예: "다음 주 화요일"은 다음 주 월요일의 다음 날)
-- "다음달 첫째 주 월요일"처럼 다음 달을 기준으로 한 표현은, 다음 달 1일 이후 첫 번째로 오는 해당 요일로 계산하세요.
-- "이번달 말"은 이번 달의 마지막 날짜로 계산하세요.
-
-반드시 아래 JSON 형식으로만 응답하세요. 마크다운 코드블록이나 설명 텍스트는 절대 포함하지 마세요.
-{"schedules":[{"date":"날짜(YYYY-MM-DD 형식, 예: ${iso})","time":"시간(예: 오후 3시, 없으면 빈 문자열)","location":"장소(없으면 빈 문자열)","content":"일정 내용"}]}
-
-- 날짜는 항상 YYYY-MM-DD 형식의 구체적인 날짜로 변환하세요. 상대적 표현을 그대로 두지 마세요.
-- 일정이 없으면 {"schedules":[]} 를 반환하세요.
-- 복수의 일정이 있으면 모두 추출하세요.`;
-}
-
-function parseSchedules(raw: string): Schedule[] {
-  try {
-    const match = raw.match(/\{[\s\S]*\}/);
-    if (!match) return [];
-    const parsed = JSON.parse(match[0]);
-    if (!Array.isArray(parsed.schedules)) return [];
-    return parsed.schedules.filter(
-      (s: unknown): s is Schedule =>
-        typeof s === "object" && s !== null && "content" in s
+function SourcePanel({ source, schedules, baseDate, activeStart }: Extraction & { activeStart?: number }) {
+  const { t } = useLocale();
+  const ranges = schedules.flatMap(row => row.evidence ?? [])
+    .sort((a, b) => a.start - b.start || b.text.length - a.text.length);
+  let cursor = 0;
+  const segments = ranges.map(({ start, text }) => {
+    if (start < cursor) return null; // Several events may share one date.
+    const prefix = source.slice(cursor, start);
+    cursor = start + text.length;
+    return (
+      <Fragment key={start}>
+        {prefix}
+        <mark className={`${highlight} aria-[current=true]:bg-(--wk-accent) aria-[current=true]:text-(--wk-surface)`}
+          aria-current={activeStart === start ? "true" : undefined} id={`source-${start}`}>{text}</mark>
+      </Fragment>
     );
-  } catch {
-    return [];
-  }
+  });
+
+  return (
+    <aside className={`${panel} hidden md:block sticky top-0`} aria-labelledby="schedule-source">
+      <h3 id="schedule-source" className="flex items-center gap-2 font-semibold">
+        <IconFileText size={18} aria-hidden />{t("se_source")}
+      </h3>
+      <p className="mt-1 text-xs text-(--wk-muted)">{tFormat(t("se_base_date"), { date: baseDate })}</p>
+      <div tabIndex={0} role="region" aria-labelledby="schedule-source"
+        className={`${sourceStyle} mt-4 max-h-[min(60dvh,calc(100dvh-13rem))] overflow-y-auto border-t border-(--wk-border) pt-3`}>
+        {segments}{source.slice(cursor)}
+      </div>
+    </aside>
+  );
 }
 
-function formatScheduleText(s: Schedule): string {
-  const lines = [`내용: ${s.content}`];
-  if (s.date) lines.unshift(`날짜: ${s.date}`);
-  if (s.time) lines.push(`시간: ${s.time}`);
-  if (s.location) lines.push(`장소: ${s.location}`);
-  return lines.join("\n");
+function MobileSource({ source, evidence }: { source: string; evidence: DateEvidence | null }) {
+  const { t } = useLocale();
+  const [open, setOpen] = useState(false);
+  const start = evidence?.start ?? 0;
+  const end = start + (evidence?.text.length ?? 0);
+  const before = source.slice(source.lastIndexOf("\n", start - 1) + 1, start);
+  const nextLine = source.indexOf("\n", end);
+  const after = source.slice(end, nextLine < 0 ? undefined : nextLine);
+  return (
+    <details className="mt-2 md:hidden" onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary className="cursor-pointer rounded-(--wk-radius-sm) py-3 font-medium text-(--wk-accent)">
+        {evidence ? t("se_related") : t("se_source")}
+      </summary>
+      {open && (
+        <blockquote className={`${sourceStyle} mt-2 bg-(--wk-rail) p-3 rounded-(--wk-radius-sm)`}>
+          {evidence ? (
+            <>
+              {before.length > 300 ? "…" + before.slice(-300) : before}
+              <mark className={highlight}>{evidence.text}</mark>
+              {after.length > 300 ? after.slice(0, 300) + "…" : after}
+            </>
+          ) : source}
+        </blockquote>
+      )}
+    </details>
+  );
+}
+
+interface CardProps {
+  index: number;
+  row: Schedule;
+  source: string;
+  baseDate: string;
+  saveDisabled: boolean;
+  onSelect: (start: number) => void;
+  onEdit: (patch: Partial<Pick<Schedule, "date" | "time">>) => void;
+  onCopy: () => void;
+  onSave: () => void;
+}
+
+function ScheduleCard({ index: i, row, source, baseDate, saveDisabled, onSelect, onEdit, onCopy, onSave }: CardProps) {
+  const { t } = useLocale();
+  const locked = row.status !== "ready" && row.status !== "failed";
+  const needsDate = !validDate(row.date);
+  const evidence = row.evidence;
+  const saveLabel = {
+    ready: t("se_save_btn"), saving: t("se_saving"), failed: t("se_retry"), saved: t("se_saved"),
+    unconfirmed: t("se_recheck"),
+  }[row.status];
+  return (
+    <article aria-labelledby={`event-${i}`} className={panel}>
+      <div className="flex flex-wrap items-center justify-between gap-1 text-xs font-semibold">
+        <span className="text-(--wk-accent)">{tFormat(t("se_schedule_badge"), { n: i + 1 })}</span>
+        <span className="md:hidden text-(--wk-muted)">{tFormat(t("se_base_date"), { date: baseDate })}</span>
+      </div>
+      <h3 id={`event-${i}`} className="mt-1 text-base font-semibold whitespace-pre-wrap">{row.content}</h3>
+      {row.location && (
+        <p className="mt-1 flex items-start gap-1 text-(--wk-muted)">
+          <IconMapPin size={16} className="mt-0.5" aria-hidden />{row.location}
+        </p>
+      )}
+      <div className="mt-3">
+        {evidence ? (
+          <p className="text-(--wk-muted)">
+            {t("se_evidence")}{" "}
+            <button className={`${highlight} hidden md:inline cursor-pointer px-1.5 py-0.5 underline underline-offset-2`}
+              aria-controls={`source-${evidence.start}`}
+              onFocus={() => onSelect(evidence.start)}
+              onClick={() => onSelect(evidence.start)}>
+              {evidence.text}
+            </button>
+            <span className={`${highlight} md:hidden px-1.5 py-0.5`}>{evidence.text}</span>
+          </p>
+        ) : <p className="text-(--wk-warning)">{t("se_unverified")}</p>}
+        <MobileSource source={source} evidence={evidence} />
+      </div>
+      <div className="mt-3 grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] font-medium">
+        <label>{t("se_date")}
+          <input type="date" className={`${field} aria-invalid:border-(--wk-warning)`}
+            value={row.date} required disabled={locked} aria-invalid={needsDate}
+            aria-describedby={needsDate ? `review-${i}` : undefined}
+            onChange={e => onEdit({ date: e.target.value })} />
+        </label>
+        <label>{t("se_time")}
+          <input type="text" className={field} value={row.time} disabled={locked}
+            onChange={e => onEdit({ time: e.target.value })} />
+        </label>
+      </div>
+      <div role="status">
+        {needsDate && <p id={`review-${i}`} className="mt-2 flex items-center gap-1 text-(--wk-warning)">
+          <IconAlertCircle size={16} aria-hidden />{t("se_review")}
+        </p>}
+        {row.status === "failed" && <p className="mt-2 text-(--wk-danger)">{t("se_toast_save_fail")}</p>}
+        {row.status === "unconfirmed" && <p className="mt-2 text-(--wk-warning)">{t("se_unconfirmed")}</p>}
+        {row.status === "saved" && <p className="mt-2 flex items-center gap-1 text-(--wk-success)">
+          <IconCheck size={16} aria-hidden />{t("se_toast_saved")}
+        </p>}
+      </div>
+      <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+        <button className="flex min-h-11 cursor-pointer items-center gap-2 rounded-(--wk-radius-sm) px-3 text-(--wk-muted) hover:bg-(--wk-hover)"
+          onClick={onCopy}>
+          <IconCopy size={16} aria-hidden />{t("copy")}
+        </button>
+        <button className={action} disabled={saveDisabled || !canSave(row)} onClick={onSave}>
+          {row.status === "saved" ? <IconCheck size={16} aria-hidden /> : <IconCalendarPlus size={16} aria-hidden />}
+          {saveLabel}
+        </button>
+      </div>
+    </article>
+  );
 }
 
 export default function ScheduleExtractor() {
   const { t } = useLocale();
+  const toast = useToast();
   const [input, setInput] = useState("");
-  const [schedules,   setSchedules]   = useState<Schedule[]>([]);
-  const [loading,     setLoading]     = useState(false);
-  const [error,       setError]       = useState("");
-  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
-  const [savedIndex,  setSavedIndex]  = useState<number | null>(null);
-  const [savedAll,    setSavedAll]    = useState(false);
-  const [userId,      setUserId]      = useState<string | null>(null);
-  const [toast, setToast] = useState<{ ok: boolean; msg: string } | null>(null);
-  const resultRef = useRef<HTMLDivElement>(null);
-
-  const showToast = (ok: boolean, msg: string) => {
-    setToast({ ok, msg });
-    setTimeout(() => setToast(null), 3000);
-  };
-
-  useEffect(() => {
-    if (schedules.length > 0) resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [schedules]);
+  const [result, setResult] = useState<Extraction | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  // undefined while checking, null when the user could not be verified.
+  const [userId, setUserId] = useState<string | null>();
+  const [activeStart, setActiveStart] = useState<number>();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const saveLock = useRef(false);
+  const schedules = result?.schedules ?? [];
+  const saving = schedules.some(row => row.status === "saving");
+  const saveDisabled = !userId || saving;
+  const pending = schedules.filter(canSave);
+  const reviewCount = schedules.filter(row => !validDate(row.date)).length;
+  const savedCount = schedules.filter(row => row.status === "saved").length;
+  const allSaved = savedCount === schedules.length;
 
   useEffect(() => {
-    const supabase = createClient();
-    supabase.auth.getUser().then(({ data }) => setUserId(data.user?.id ?? null));
-  }, []);
+    if (userId !== undefined) return;
+    let active = true;
+    createClient().auth.getUser().then(({ data, error }) => {
+      if (active) setUserId(error ? null : data.user?.id ?? null);
+    }).catch(() => {
+      if (active) setUserId(null);
+    });
+    return () => { active = false; };
+  }, [userId]);
 
-  const handleSaveToCalendar = async (s: Schedule, index: number) => {
-    if (!userId) {
-      showToast(false, t("se_toast_login"));
-      return;
+  useEffect(() => {
+    if (schedules.length) {
+      heading.current?.focus({ preventScroll: true });
+      heading.current?.scrollIntoView({ block: "start" });
     }
-    const date = parseKoreanDate(s.date) ?? new Date().toISOString().slice(0, 10);
-    try {
-      await addEvent(userId, {
-        date,
-        title: s.content,
-        time:  s.time     || undefined,
-        location: s.location || undefined,
-      });
-      setSavedIndex(index);
-      setTimeout(() => setSavedIndex(null), 2000);
-      showToast(true, t("se_toast_saved"));
-    } catch {
-      showToast(false, t("se_toast_save_fail"));
-    }
-  };
+  }, [schedules.length]);
 
-  const handleExtract = async () => {
-    if (!input.trim()) return;
+  function selectEvidence(start: number) {
+    setActiveStart(start);
+    // Scroll inside the source only, keeping the selected card and keyboard focus in place.
+    const mark = document.getElementById(`source-${start}`);
+    const pane = mark?.parentElement;
+    if (!mark || !pane) return;
+    const bounds = pane.getBoundingClientRect();
+    const target = mark.getBoundingClientRect();
+    if (target.top < bounds.top || target.bottom > bounds.bottom) {
+      pane.scrollTop += target.top - bounds.top - (bounds.height - target.height) / 2;
+    }
+  }
+
+  async function handleExtract() {
+    if (loading || saving || saveLock.current || !input.trim()) return;
+    const source = input;
+    const { baseDate, systemPrompt } = extractionContext(new Date());
     setLoading(true);
     setError("");
-    setSchedules([]);
-
+    setResult(null);
+    setActiveStart(undefined);
     try {
       const res = await fetch("/api/groq", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: [{ role: "user", content: input }],
-          systemPrompt: buildSystemPrompt(),
-        }),
+        body: JSON.stringify({ messages: [{ role: "user", content: source }], systemPrompt }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? t("unknown_error"));
-      const parsed = parseSchedules(data.result);
-      if (parsed.length === 0) {
+      const rows = parseSchedules(data.result, source);
+      if (!rows.length) {
         setError(t("se_error_no_schedule"));
       } else {
-        setSchedules(parsed);
+        setResult({ source, baseDate, schedules: rows });
         trackUsage("schedule");
       }
     } catch (e) {
@@ -155,198 +252,136 @@ export default function ScheduleExtractor() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
-  const handleCopyOne = async (s: Schedule, index: number) => {
-    await navigator.clipboard.writeText(formatScheduleText(s));
-    setCopiedIndex(index);
-    setTimeout(() => setCopiedIndex(null), 2000);
-  };
+  function updateRow(index: number, patch: Partial<Pick<Schedule, "date" | "time" | "status" | "attempt">>) {
+    setResult(current => current && ({
+      ...current,
+      schedules: current.schedules.map((row, i) => {
+        if (i !== index) return row;
+        if (patch.status === "ready" && row.status !== "ready" && row.status !== "failed") return row;
+        return { ...row, ...patch };
+      }),
+    }));
+  }
 
-  const handleSaveAll = async () => {
-    if (!userId) {
-      showToast(false, t("se_toast_login"));
-      return;
-    }
-    const results = await Promise.allSettled(
-      schedules.map((s) => {
-        const date = parseKoreanDate(s.date) ?? new Date().toISOString().slice(0, 10);
-        return addEvent(userId, { date, title: s.content, time: s.time || undefined, location: s.location || undefined });
-      })
+  async function save(onlyIndex?: number) {
+    if (saveLock.current || saving || !userId) return;
+    const targets = schedules.flatMap((row, index) =>
+      (onlyIndex === undefined || onlyIndex === index) && canSave(row) ? [{ row, index }] : []
     );
-    if (results.every((result) => result.status === "fulfilled")) {
-      setSavedAll(true);
-      setTimeout(() => setSavedAll(false), 2000);
-      showToast(true, t("se_toast_all_saved"));
-    } else {
-      showToast(false, t("se_toast_some_fail"));
+    if (!targets.length) return;
+    saveLock.current = true;
+    try {
+      const outcomes = await Promise.all(targets.map(async ({ row, index }) => {
+        let attempt: ScheduleAttempt | undefined = row.attempt;
+        try {
+          attempt ??= {
+            id: crypto.randomUUID(), user_id: userId, title: row.content,
+            date: row.date, time: row.time.trim() || null, location: row.location || null,
+          };
+          updateRow(index, { status: "saving", attempt });
+          const status = await saveSchedule(attempt, row.status === "unconfirmed");
+          updateRow(index, { status });
+          return status;
+        } catch {
+          const status = attempt ? "unconfirmed" : "failed";
+          updateRow(index, { status });
+          return status;
+        }
+      }));
+      if (outcomes.includes("unconfirmed")) {
+        toast.error(t("se_unconfirmed"));
+      } else if (outcomes.includes("failed")) {
+        toast.error(t(outcomes.includes("saved") ? "se_toast_some_fail" : "se_toast_save_fail"));
+      } else {
+        toast.success(t(onlyIndex === undefined && !reviewCount ? "se_toast_all_saved" : "se_toast_saved"));
+      }
+    } finally {
+      saveLock.current = false;
     }
-  };
+  }
+
+  async function copy(row: Schedule) {
+    const lines = [
+      validDate(row.date) && `${t("se_date")}: ${row.date}`,
+      `${t("se_content")}: ${row.content}`,
+      row.time.trim() && `${t("se_time")}: ${row.time.trim()}`,
+      row.location && `${t("se_location")}: ${row.location}`,
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.filter(Boolean).join("\n"));
+      toast.success(t("copied"));
+    } catch {
+      toast.error(t("se_copy_failed"));
+    }
+  }
 
   return (
-    <div className="flex flex-col gap-3 max-w-5xl mx-auto w-full">
-      {/* 토스트 */}
-      {toast && (
-        <div className={`fixed bottom-6 right-6 z-[100] flex items-center gap-3 px-4 py-3 rounded-xl shadow-lg text-sm font-medium ${
-          toast.ok ? "bg-green-500 text-white" : "bg-red-500 text-white"
-        }`}>
-          {toast.ok ? (
-            <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-            </svg>
-          ) : (
-            <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          )}
-          {toast.msg}
-        </div>
-      )}
-
-      {/* 입력 카드 */}
-      <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-4 shadow-sm flex flex-col shrink-0">
-        <label className="block text-sm font-medium text-slate-700 dark:text-zinc-300 mb-2">
-          {t("se_label")}
-        </label>
-        <textarea
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder={t("se_ph_input")}
-          rows={5}
-          className="w-full px-4 py-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm text-slate-800 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 resize-none focus:outline-none focus:ring-2 focus:ring-[#6C63FF]/40 transition"
-        />
-        <div className="flex justify-end mt-3">
-          <button
-            onClick={handleExtract}
-            disabled={loading || !input.trim()}
-            className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-            style={{ background: "linear-gradient(135deg, #6C63FF, #8B85FF)" }}
-          >
-            {loading ? (
-              <>
-                <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                {t("se_loading")}
-              </>
-            ) : (
-              <>
-                <IconCalendarEvent className="w-4 h-4" />
-                {t("se_extract_btn")}
-              </>
-            )}
+    <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 text-sm [overflow-wrap:anywhere]">
+      <div className={panel}>
+        <label htmlFor="schedule-input" className="font-semibold">{t("se_label")}</label>
+        <textarea id="schedule-input" value={input} onChange={e => setInput(e.target.value)}
+          placeholder={t("se_ph_input")} rows={4} className={`${field} resize-y leading-6`} />
+        <div className="mt-3 flex justify-end">
+          <button className={action} onClick={handleExtract} disabled={loading || saving || !input.trim()}>
+            <IconCalendarEvent size={18} aria-hidden />
+            {loading ? t("se_loading") : t("se_extract_btn")}
           </button>
         </div>
       </div>
+      {error && <p role="alert" className="text-(--wk-danger)">{error}</p>}
 
-      {/* 에러 */}
-      {error && (
-        <div role="alert" className="flex items-start gap-3 px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 text-sm">
-          <svg className="w-4 h-4 mt-0.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-              d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-          </svg>
-          {error}
-        </div>
-      )}
-
-      {/* 결과 */}
-      {schedules.length > 0 && (
-        <>
-          {/* 결과 헤더 */}
-          <div ref={resultRef} className="flex items-center justify-between px-1">
-            <span className="text-sm font-semibold text-slate-700 dark:text-zinc-300">
-              {tFormat(t("se_result_count"), { n: String(schedules.length) })}
-            </span>
-            <button
-              onClick={handleSaveAll}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800 transition"
-            >
-              {savedAll ? (
-                <><IconCheck className="w-3.5 h-3.5 text-emerald-500" />{t("se_saved_all")}</>
-              ) : (
-                <><IconCalendarPlus className="w-3.5 h-3.5" />{t("se_save_all_btn")}</>
-              )}
+      {result && (
+        <section aria-labelledby="schedule-results">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 id="schedule-results" tabIndex={-1} ref={heading} className="font-semibold text-base">
+                {tFormat(t("se_result_count"), { n: schedules.length })}
+              </h2>
+              <div role="status" className="flex flex-wrap gap-x-3 text-sm">
+                {userId === undefined && <span className="text-(--wk-muted)">{t("se_auth_checking")}</span>}
+                {userId === null && (
+                  <button className="cursor-pointer text-(--wk-warning) underline" onClick={() => setUserId(undefined)}>
+                    {t("se_auth_retry")}
+                  </button>
+                )}
+                {savedCount > 0 && <span className="text-(--wk-muted)">
+                  {tFormat(t("se_progress"), { saved: savedCount, remaining: schedules.length - savedCount })}
+                </span>}
+                {reviewCount > 0 && <span className="text-(--wk-warning)">{tFormat(t("se_review_count"), { n: reviewCount })}</span>}
+              </div>
+            </div>
+            <button className={action} onClick={() => save()} disabled={saveDisabled || !pending.length}>
+              {allSaved ? <IconCheck size={18} aria-hidden /> : <IconCalendarPlus size={18} aria-hidden />}
+              {allSaved ? t("se_saved_all") : saving ? t("se_saving")
+                : !pending.length || pending.length === schedules.length ? t("se_save_all_btn")
+                : tFormat(t("se_save_remaining"), { n: pending.length })}
             </button>
           </div>
-
-          {/* 일정 카드 그리드 */}
-          <div className="grid gap-3 sm:grid-cols-2">
-            {schedules.map((s, i) => (
-              <div
-                key={i}
-                className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-4 shadow-sm flex flex-col gap-3"
-              >
-                {/* 카드 헤더 */}
-                <div className="flex items-center justify-between">
-                  <span
-                    className="text-xs font-semibold px-2.5 py-1 rounded-full text-white"
-                    style={{ background: "linear-gradient(135deg, #6C63FF, #8B85FF)" }}
-                  >
-                    {tFormat(t("se_schedule_badge"), { n: String(i + 1) })}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => handleSaveToCalendar(s, i)}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-zinc-700 text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800 transition"
-                    >
-                      {savedIndex === i ? (
-                        <><IconCheck className="w-3.5 h-3.5 text-emerald-500" />{t("se_saved")}</>
-                      ) : (
-                        <><IconCalendarPlus className="w-3.5 h-3.5" />{t("se_save_btn")}</>
-                      )}
-                    </button>
-                    <button
-                      onClick={() => handleCopyOne(s, i)}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-zinc-700 text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800 transition"
-                    >
-                      {copiedIndex === i ? (
-                        <><IconCheck className="w-3.5 h-3.5 text-emerald-500" />{t("copied")}</>
-                      ) : (
-                        <><IconCopy className="w-3.5 h-3.5" />{t("copy")}</>
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 일정 필드 */}
-                <div className="space-y-2">
-                  {s.date && (
-                    <div className="flex items-start gap-2.5">
-                      <IconCalendarEvent className="w-4 h-4 text-[#4D44CC] dark:text-[#8B85FF] shrink-0 mt-0.5" />
-                      <span className="text-sm text-slate-700 dark:text-zinc-300">{s.date}</span>
-                    </div>
-                  )}
-                  {s.time && (
-                    <div className="flex items-start gap-2.5">
-                      <IconClock className="w-4 h-4 text-[#4D44CC] dark:text-[#8B85FF] shrink-0 mt-0.5" />
-                      <span className="text-sm text-slate-700 dark:text-zinc-300">{s.time}</span>
-                    </div>
-                  )}
-                  {s.location && (
-                    <div className="flex items-start gap-2.5">
-                      <IconMapPin className="w-4 h-4 text-[#4D44CC] dark:text-[#8B85FF] shrink-0 mt-0.5" />
-                      <span className="text-sm text-slate-700 dark:text-zinc-300">{s.location}</span>
-                    </div>
-                  )}
-                  <div className="flex items-start gap-2.5">
-                    <IconNotes className="w-4 h-4 text-[#4D44CC] dark:text-[#8B85FF] shrink-0 mt-0.5" />
-                    <span className="text-sm text-slate-700 dark:text-zinc-300 leading-relaxed">{s.content}</span>
-                  </div>
-                </div>
-              </div>
-            ))}
+          <div className="grid items-start gap-4 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+            <SourcePanel {...result} activeStart={activeStart} />
+            <div className="grid min-w-0 gap-3">
+              {schedules.map((row, i) => (
+                <ScheduleCard
+                  key={i} row={row} index={i} source={result.source} baseDate={result.baseDate}
+                  saveDisabled={saveDisabled}
+                  onSelect={selectEvidence}
+                  onEdit={patch => updateRow(i, { ...patch, status: "ready", attempt: undefined })}
+                  onCopy={() => copy(row)}
+                  onSave={() => save(i)}
+                />
+              ))}
+            </div>
           </div>
-
-        </>
+        </section>
       )}
-      <HelpButton
-        title={t("help_se_title")}
-        steps={[
-          { step: t("help_se_1_step"), desc: t("help_se_1_desc") },
-          { step: t("help_se_2_step"), desc: t("help_se_2_desc") },
-          { step: t("help_se_3_step"), desc: t("help_se_3_desc") },
-          { step: t("help_se_4_step"), desc: t("help_se_4_desc") },
-        ]}
-      />
+      <HelpButton title={t("help_se_title")} steps={[
+        { step: t("help_se_1_step"), desc: t("help_se_1_desc") },
+        { step: t("help_se_2_step"), desc: t("help_se_2_desc") },
+        { step: t("help_se_3_step"), desc: t("help_se_3_desc") },
+        { step: t("help_se_4_step"), desc: t("help_se_4_desc") },
+      ]} />
     </div>
   );
 }
