@@ -47,26 +47,28 @@ test("사용자 확인 전에는 개별·전체 저장을 막고 응답 후 각�
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
   let held = false;
-  await page.route("**/auth/v1/user", async route => {
-    if (new URL(page.url()).pathname !== "/schedule") return route.continue();
-    const response = await route.fetch();
-    held = true;
-    await pending;
-    await route.fulfill({ response });
+  const userRoute = "**/auth/v1/user";
+  await page.route(userRoute, async route => {
+    if (new URL(page.url()).pathname === "/schedule") {
+      held = true;
+      await pending;
+    }
+    await route.continue();
   });
 
   const cards = page.getByRole("article");
   const single = cards.first().getByRole("button", { name: "일정 저장" });
   const bulk = page.getByRole("button", { name: "저장 가능한 2건 추가" });
   const login = page.getByText("로그인 후 이용해주세요.", { exact: true });
-  const { writes } = await setup(page, "ko");
+  let writes: ScheduleAttempt[];
   try {
+    ({ writes } = await setup(page, "ko"));
     await page.locator("textarea").fill(source);
     await page.getByRole("button", { name: "일정 추출하기" }).click();
     await expect(cards).toHaveCount(4);
     await expect.poll(() => held).toBe(true);
     await expect(page.getByText("로그인 상태 확인 중…")).toBeVisible();
-    // Editing stays available while the real user response is held.
+    // Editing stays available while the user request is held.
     await cards.nth(1).getByLabel("날짜").fill("");
     await cards.nth(2).getByLabel("날짜").fill("2027-01-02");
     await expect(single).toBeDisabled();
@@ -77,6 +79,7 @@ test("사용자 확인 전에는 개별·전체 저장을 막고 응답 후 각�
     expect(writes).toHaveLength(0);
   } finally {
     release();
+    await page.unroute(userRoute);
   }
   await expect(single).toBeEnabled();
   await expect(bulk).toBeEnabled();
