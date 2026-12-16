@@ -94,14 +94,14 @@ interface CardProps {
   row: Schedule;
   source: string;
   baseDate: string;
-  saving: boolean;
+  saveDisabled: boolean;
   onSelect: (start: number) => void;
   onEdit: (patch: Partial<Pick<Schedule, "date" | "time">>) => void;
   onCopy: () => void;
   onSave: () => void;
 }
 
-function ScheduleCard({ index: i, row, source, baseDate, saving, onSelect, onEdit, onCopy, onSave }: CardProps) {
+function ScheduleCard({ index: i, row, source, baseDate, saveDisabled, onSelect, onEdit, onCopy, onSave }: CardProps) {
   const { t } = useLocale();
   const locked = row.status !== "ready" && row.status !== "failed";
   const needsDate = !validDate(row.date);
@@ -164,7 +164,7 @@ function ScheduleCard({ index: i, row, source, baseDate, saving, onSelect, onEdi
           onClick={onCopy}>
           <IconCopy size={16} aria-hidden />{t("copy")}
         </button>
-        <button className={action} disabled={saving || !canSave(row)} onClick={onSave}>
+        <button className={action} disabled={saveDisabled || !canSave(row)} onClick={onSave}>
           {row.status === "saved" ? <IconCheck size={16} aria-hidden /> : <IconCalendarPlus size={16} aria-hidden />}
           {saveLabel}
         </button>
@@ -180,20 +180,29 @@ export default function ScheduleExtractor() {
   const [result, setResult] = useState<Extraction | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [userId, setUserId] = useState<string | null>(null);
+  // undefined while checking, null when the user could not be verified.
+  const [userId, setUserId] = useState<string | null>();
   const [activeStart, setActiveStart] = useState<number>();
   const heading = useRef<HTMLHeadingElement>(null);
   const saveLock = useRef(false);
   const schedules = result?.schedules ?? [];
   const saving = schedules.some(row => row.status === "saving");
+  const saveDisabled = !userId || saving;
   const pending = schedules.filter(canSave);
   const reviewCount = schedules.filter(row => !validDate(row.date)).length;
   const savedCount = schedules.filter(row => row.status === "saved").length;
   const allSaved = savedCount === schedules.length;
 
   useEffect(() => {
-    createClient().auth.getUser().then(({ data }) => setUserId(data.user?.id ?? null));
-  }, []);
+    if (userId !== undefined) return;
+    let active = true;
+    createClient().auth.getUser().then(({ data, error }) => {
+      if (active) setUserId(error ? null : data.user?.id ?? null);
+    }).catch(() => {
+      if (active) setUserId(null);
+    });
+    return () => { active = false; };
+  }, [userId]);
 
   useEffect(() => {
     if (schedules.length) {
@@ -257,8 +266,7 @@ export default function ScheduleExtractor() {
   }
 
   async function save(onlyIndex?: number) {
-    if (saveLock.current || saving) return;
-    if (!userId) return toast.error(t("se_toast_login"));
+    if (saveLock.current || saving || !userId) return;
     const targets = schedules.flatMap((row, index) =>
       (onlyIndex === undefined || onlyIndex === index) && canSave(row) ? [{ row, index }] : []
     );
@@ -332,13 +340,19 @@ export default function ScheduleExtractor() {
                 {tFormat(t("se_result_count"), { n: schedules.length })}
               </h2>
               <div role="status" className="flex flex-wrap gap-x-3 text-sm">
+                {userId === undefined && <span className="text-(--wk-muted)">{t("se_auth_checking")}</span>}
+                {userId === null && (
+                  <button className="cursor-pointer text-(--wk-warning) underline" onClick={() => setUserId(undefined)}>
+                    {t("se_auth_retry")}
+                  </button>
+                )}
                 {savedCount > 0 && <span className="text-(--wk-muted)">
                   {tFormat(t("se_progress"), { saved: savedCount, remaining: schedules.length - savedCount })}
                 </span>}
                 {reviewCount > 0 && <span className="text-(--wk-warning)">{tFormat(t("se_review_count"), { n: reviewCount })}</span>}
               </div>
             </div>
-            <button className={action} onClick={() => save()} disabled={saving || !pending.length}>
+            <button className={action} onClick={() => save()} disabled={saveDisabled || !pending.length}>
               {allSaved ? <IconCheck size={18} aria-hidden /> : <IconCalendarPlus size={18} aria-hidden />}
               {allSaved ? t("se_saved_all") : saving ? t("se_saving")
                 : !pending.length || pending.length === schedules.length ? t("se_save_all_btn")
@@ -351,7 +365,7 @@ export default function ScheduleExtractor() {
               {schedules.map((row, i) => (
                 <ScheduleCard
                   key={i} row={row} index={i} source={result.source} baseDate={result.baseDate}
-                  saving={saving}
+                  saveDisabled={saveDisabled}
                   onSelect={selectEvidence}
                   onEdit={patch => updateRow(i, { ...patch, status: "ready", attempt: undefined })}
                   onCopy={() => copy(row)}

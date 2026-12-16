@@ -43,6 +43,52 @@ async function setup(page: Page, language: "ko" | "en") {
   return { writes, prompt: () => prompt };
 }
 
+test("사용자 확인 전에는 개별·전체 저장을 막고 응답 후 각각 한 번만 저장", async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let held = false;
+  await page.route("**/auth/v1/user", async route => {
+    if (new URL(page.url()).pathname !== "/schedule") return route.continue();
+    const response = await route.fetch();
+    held = true;
+    await pending;
+    await route.fulfill({ response });
+  });
+
+  const cards = page.getByRole("article");
+  const single = cards.first().getByRole("button", { name: "일정 저장" });
+  const bulk = page.getByRole("button", { name: "저장 가능한 2건 추가" });
+  const login = page.getByText("로그인 후 이용해주세요.", { exact: true });
+  const { writes } = await setup(page, "ko");
+  try {
+    await page.locator("textarea").fill(source);
+    await page.getByRole("button", { name: "일정 추출하기" }).click();
+    await expect(cards).toHaveCount(4);
+    await expect.poll(() => held).toBe(true);
+    await expect(page.getByText("로그인 상태 확인 중…")).toBeVisible();
+    // Editing stays available while the real user response is held.
+    await cards.nth(1).getByLabel("날짜").fill("");
+    await cards.nth(2).getByLabel("날짜").fill("2027-01-02");
+    await expect(single).toBeDisabled();
+    await expect(bulk).toBeDisabled();
+    await single.evaluate(button => (button as HTMLButtonElement).click());
+    await bulk.evaluate(button => (button as HTMLButtonElement).click());
+    await expect(login).toHaveCount(0);
+    expect(writes).toHaveLength(0);
+  } finally {
+    release();
+  }
+  await expect(single).toBeEnabled();
+  await expect(bulk).toBeEnabled();
+  await expect(page.getByText("로그인 상태 확인 중…")).toHaveCount(0);
+  await single.click();
+  await expect(cards.first()).toContainText("저장되었습니다");
+  await page.getByRole("button", { name: "저장 가능한 1건 추가" }).click();
+  await expect(cards.nth(2)).toContainText("저장되었습니다");
+  await expect(login).toHaveCount(0);
+  expect(writes.map(row => row.title)).toEqual(["기획 회의", "추후 공지"]);
+});
+
 test("원문과 기준일 보존, 날짜 확인, 개별 저장과 전체 저장 재시도", async ({ page }) => {
   const requests = await setup(page, "ko");
   await page.evaluate(() => {
@@ -133,6 +179,7 @@ test("전체 저장 중 중복 요청 차단과 같은 날짜 표현의 원문 �
   await page.getByRole("button", { name: "일정 추출하기" }).click();
   const cards = page.getByRole("article");
   await expect(page.getByRole("heading", { name: "추출된 일정 2건" })).toBeFocused();
+  await expect(page.getByRole("button", { name: "전체 일정 추가" })).toBeEnabled();
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "전체 일정 추가" })).toBeFocused();
   await page.keyboard.press("Tab");
@@ -162,8 +209,10 @@ for (const order of ["개별→전체", "전체→개별", "개별→개별", "�
     await page.getByRole("button", { name: "일정 추출하기" }).click();
     const cards = page.getByRole("article");
     await expect(cards).toHaveCount(4);
-    const bulk = page.locator("section[aria-labelledby=schedule-results] > div:first-child button");
+    const bulk = page.locator("section[aria-labelledby=schedule-results] > div:first-child > button");
     const single = cards.first().getByRole("button", { name: "일정 저장" });
+    await expect(single).toBeEnabled();
+    await expect(bulk).toBeEnabled();
     const one = await single.elementHandle();
     await bulk.evaluate((all, { one, order }) => {
       // Keep both clicks in one JS task, before React can disable the controls.
