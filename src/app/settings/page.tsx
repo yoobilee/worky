@@ -240,6 +240,8 @@ function SettingsContent() {
   const dirty = (section: SettingsSection) => setStates(prev => ({ ...prev, [section]: "dirty" }));
   const runSave = async (section: SettingsSection, operation: () => Promise<void>) => {
     if (pending.current.has(section)) return;
+    if (section === "menu" && pending.current.has("job")) return;
+    if (section === "job" && pending.current.has("menu")) return;
     pending.current.add(section);
     retries.current[section] = operation;
     setStates(prev => ({ ...prev, [section]: "saving" }));
@@ -288,9 +290,11 @@ function SettingsContent() {
     void runSave("info", () => persist({ sender_info: info as unknown as Record<string, string> }));
   };
   const handleMenuToggle = (href: string) => {
-    const next = { ...menuSettings, [href]: !isRouteEnabled(menuSettings, href) };
-    const previous = menuSettings;
+    const enabled = !isRouteEnabled(menuSettings, href);
     void runSave("menu", async () => {
+      // Retrying a toggle after changing presets must keep the other menu selections.
+      const previous = loadMenuSettings();
+      const next = { ...previous, [href]: enabled };
       setMenuSettings(next); saveMenuSettings(next);
       try { await persist({ menu_settings: next }); }
       catch (error) { setMenuSettings(previous); saveMenuSettings(previous); throw error; }
@@ -462,7 +466,7 @@ function SettingsContent() {
             <span>{state === "saving" ? t("st_saving") : state === "error" ? t("st_save_error") : state === "saved" ? t(activeSection === "notif" ? "st_local_saved" : "save_done") : state === "dirty" ? t("st_unsaved") : t(manualSave ? "st_manual_hint" : activeSection === "notif" ? "st_local_hint" : "st_auto_hint")}</span>
           </div>
           {manualSave ? <button type="button" className="st-button st-button--primary" disabled={busy || (activeSection === "github" && (!githubPatInput.trim() || !githubRepoInput.trim()))} onClick={manualSave}><IconDeviceFloppy size={18} aria-hidden="true" />{t(busy ? "st_saving" : "save")}</button> :
-            state === "error" && <button type="button" className="st-button" onClick={() => { const operation = retries.current[activeSection]; if (operation) void runSave(activeSection, operation); }}>{t("st_retry")}</button>}
+            state === "error" && <button type="button" className="st-button" disabled={busy} onClick={() => { const operation = retries.current[activeSection]; if (operation) void runSave(activeSection, operation); }}>{t("st_retry")}</button>}
         </footer>
       </section>
     </div>

@@ -100,6 +100,44 @@ test("자동 저장 실패는 메뉴·언어 선택을 복원하고 재시도로
   await expect(page.getByRole("button", { name: "English", exact: true })).toHaveAttribute("aria-pressed", "true");
 });
 
+test("메뉴 토글 재시도는 이후 적용한 직업군 프리셋을 보존한다", async ({ page }) => {
+  const { settings } = await workspace(page);
+  let rejectFirstToggle = true;
+  await page.route("**/rest/v1/user_settings?**", route => {
+    const request = route.request();
+    if (request.method() !== "GET" && rejectFirstToggle && request.postDataJSON()?.menu_settings) {
+      rejectFirstToggle = false;
+      return route.fulfill({ status: 500, json: { message: "Simulated menu save failure" } });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/settings?section=menu");
+  const summary = page.getByRole("switch", { name: "문서 요약", exact: true });
+  await expect(summary).toHaveAttribute("aria-checked", "true");
+  await summary.click();
+  await expect(page.locator(".st-save-state")).toHaveAttribute("role", "alert");
+  await expect(summary).toHaveAttribute("aria-checked", "true");
+
+  await page.getByRole("button", { name: "직업군 설정", exact: true }).click();
+  await page.getByRole("button", { name: /마케팅/ }).click();
+  await page.getByRole("button", { name: "확인", exact: true }).click();
+  await expect(page.locator(".st-save-state")).toHaveText("저장됐습니다");
+  expect(settings.job_preset).toBe("marketing");
+  const presetMenu = { ...(settings.menu_settings as Record<string, boolean>) };
+  expect(presetMenu["/clients"]).toBe(true);
+  expect(presetMenu["/summary"]).toBe(true);
+
+  await page.getByRole("button", { name: "메뉴 설정", exact: true }).click();
+  await page.getByRole("button", { name: "다시 시도", exact: true }).click();
+  await expect(page.locator(".st-save-state")).toHaveText("저장됐습니다");
+  expect(settings.menu_settings).toEqual({ ...presetMenu, "/summary": false });
+  await page.reload();
+  await expect(summary).toHaveAttribute("aria-checked", "false");
+  await expect(page.locator('.st-menu-row[data-route="/clients"]').getByRole("switch"))
+    .toHaveAttribute("aria-checked", "true");
+});
+
 test("브라우저 알림 권한 상태와 로컬 선택은 재방문 후 유지된다", async ({ page }) => {
   // The Windows headless browser reports denied even with grantPermissions.
   // Model the permission API explicitly; this does not claim OS delivery coverage.
