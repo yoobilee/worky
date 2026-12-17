@@ -499,3 +499,181 @@ test("바로가기 추가 대화상자 안의 클릭은 패널을 닫지 않고 
   expect(errors).toEqual([]);
   expect(networkErrors).toEqual([]);
 });
+
+test("메모 저장 대기 중 탭을 바꿔도 각 메모의 마지막 입력을 복원한다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  await page.route("**/rest/v1/memos?**", route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = request.postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  await page.goto("/todo");
+  const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  const workTab = page.getByRole("button", { name: "업무 메모", exact: true });
+  const meetingTab = page.getByRole("button", { name: "회의 메모", exact: true });
+  const personalTab = page.getByRole("button", { name: "개인 메모", exact: true });
+  await expect(memo).toHaveValue("기존 업무");
+
+  const time = new Date("2026-09-27T09:00:00+09:00");
+  await page.clock.install({ time });
+  await page.clock.pauseAt(new Date(time.getTime() + 1000));
+  await memo.fill("중간 업무 입력", { force: true });
+  await meetingTab.click({ force: true });
+  await memo.fill("마지막 회의 입력", { force: true });
+  await workTab.click({ force: true });
+  await memo.fill("마지막 업무 입력", { force: true });
+  await personalTab.click({ force: true });
+  expect(writes).toEqual([]);
+
+  await page.clock.runFor(500);
+  await expect.poll(() => writes).toEqual([
+    { meeting_memo: "마지막 회의 입력" },
+    { work_memo: "마지막 업무 입력" },
+  ]);
+  await expect(page.getByText(/^(저장 중\.\.\.|방금 저장됨 ✓)$/)).toHaveCount(0);
+  await page.clock.resume();
+  await page.reload();
+  await expect(memo).toHaveValue("마지막 업무 입력");
+  await meetingTab.click();
+  await expect(memo).toHaveValue("마지막 회의 입력");
+  await personalTab.click();
+  await expect(memo).toHaveValue("기존 개인");
+});
+
+test("메모 저장 응답이 늦어도 다른 탭 저장과 현재 탭 초기화가 순서대로 완료된다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let releaseFirst!: () => void;
+  const firstResponse = new Promise<void>(resolve => { releaseFirst = resolve; });
+  await page.route("**/rest/v1/memos?**", async route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = request.postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    if (patch.work_memo === "저장 중인 업무") await firstResponse;
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    const workTab = page.getByRole("button", { name: "업무 메모", exact: true });
+    const meetingTab = page.getByRole("button", { name: "회의 메모", exact: true });
+    const personalTab = page.getByRole("button", { name: "개인 메모", exact: true });
+    const saving = page.getByText("저장 중...", { exact: true });
+    const saved = page.getByText("방금 저장됨 ✓", { exact: true });
+    await expect(memo).toHaveValue("기존 업무");
+
+    const time = new Date("2026-09-27T09:00:00+09:00");
+    await page.clock.install({ time });
+    await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    await memo.fill("저장 중인 업무", { force: true });
+    await page.clock.runFor(500);
+    await expect.poll(() => writes).toEqual([{ work_memo: "저장 중인 업무" }]);
+    await expect(saving).toBeVisible();
+    await expect(saved).toHaveCount(0);
+
+    await meetingTab.click({ force: true });
+    await memo.fill("마지막 회의 입력", { force: true });
+    await workTab.click({ force: true });
+    await memo.fill("초기화될 업무 입력", { force: true });
+    await page.getByRole("button", { name: "메모 전체 삭제" }).click({ force: true });
+    await page.getByRole("button", { name: "삭제", exact: true }).click({ force: true });
+    await expect(memo).toHaveValue("");
+    await meetingTab.click({ force: true });
+    await page.clock.runFor(500);
+    await expect(saving).toBeVisible();
+    await expect(saved).toHaveCount(0);
+    expect(writes).toEqual([{ work_memo: "저장 중인 업무" }]);
+
+    releaseFirst();
+    await expect.poll(() => writes).toEqual([
+      { work_memo: "저장 중인 업무" },
+      { work_memo: "" },
+      { meeting_memo: "마지막 회의 입력" },
+    ]);
+    await expect(saved).toBeVisible();
+    await personalTab.click({ force: true });
+    await expect(saved).toHaveCount(0);
+    await expect(saving).toHaveCount(0);
+    await expect(memo).toHaveValue("기존 개인");
+    await page.clock.resume();
+    await page.reload();
+    await expect(memo).toHaveValue("");
+    await meetingTab.click();
+    await expect(memo).toHaveValue("마지막 회의 입력");
+  } finally {
+    releaseFirst();
+  }
+});
+
+test("다른 탭의 저장 실패가 현재 탭의 저장 완료와 다음 저장을 막지 않는다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let releaseFailure!: () => void;
+  const failureResponse = new Promise<void>(resolve => { releaseFailure = resolve; });
+  await page.route("**/rest/v1/memos?**", async route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = request.postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    if (patch.work_memo === "실패 입력") {
+      await failureResponse;
+      return route.fulfill({ status: 503, json: { message: "forced memo save failure" } });
+    }
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    const workTab = page.getByRole("button", { name: "업무 메모", exact: true });
+    const meetingTab = page.getByRole("button", { name: "회의 메모", exact: true });
+    const saving = page.getByText("저장 중...", { exact: true });
+    const saved = page.getByText("방금 저장됨 ✓", { exact: true });
+    await expect(memo).toHaveValue("기존 업무");
+    const time = new Date("2026-09-27T09:00:00+09:00");
+    await page.clock.install({ time });
+    await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    await memo.fill("실패 입력", { force: true });
+    await page.clock.runFor(500);
+    await expect.poll(() => writes).toEqual([{ work_memo: "실패 입력" }]);
+    await meetingTab.click({ force: true });
+    await memo.fill("회의 저장", { force: true });
+    await page.clock.runFor(500);
+    await expect(saving).toBeVisible();
+    await expect(saved).toHaveCount(0);
+    releaseFailure();
+    await expect(page.getByText("메모 저장에 실패했습니다.", { exact: true })).toBeVisible();
+    await expect(saved).toBeVisible();
+    await workTab.click({ force: true });
+    await expect(saved).toHaveCount(0);
+    await expect(saving).toHaveCount(0);
+    await expect(memo).toHaveValue("실패 입력");
+    await memo.fill("업무 재저장", { force: true });
+    await page.clock.runFor(500);
+    await expect(saved).toBeVisible();
+    await expect.poll(() => writes).toEqual([
+      { work_memo: "실패 입력" },
+      { meeting_memo: "회의 저장" },
+      { work_memo: "업무 재저장" },
+    ]);
+    await page.clock.resume();
+    await page.reload();
+    await expect(memo).toHaveValue("업무 재저장");
+    await meetingTab.click();
+    await expect(memo).toHaveValue("회의 저장");
+  } finally {
+    releaseFailure();
+  }
+});

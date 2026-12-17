@@ -128,7 +128,8 @@ export default function TodoMemo() {
   const [memoTab,        setMemoTab]        = useState<MemoTab>("업무");
   const [confirmAction,  setConfirmAction]  = useState<"memo" | "completed" | null>(null);
   const [memos,        setMemos]        = useState<Record<MemoTab, string>>({ 업무: "", 회의: "", 개인: "" });
-  const [saveStatus,   setSaveStatus]   = useState<SaveStatus>("idle");
+  const [saveStatuses, setSaveStatuses] = useState<Record<MemoTab, SaveStatus>>({ 업무: "idle", 회의: "idle", 개인: "idle" });
+  const saveStatus = saveStatuses[memoTab];
   const [hydrated,     setHydrated]     = useState(false);
   const [userId,       setUserId]       = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(todayKey);
@@ -144,9 +145,10 @@ export default function TodoMemo() {
   const [isLargeScreen, setIsLargeScreen] = useState(false);
 
   const inputRef        = useRef<HTMLInputElement>(null);
-  const debounceRef     = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const savedTimerRef   = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const memoSaveAttemptRef = useRef(0);
+  const debounceRef     = useRef<Partial<Record<MemoTab, ReturnType<typeof setTimeout>>>>({});
+  const savedTimerRef   = useRef<Partial<Record<MemoTab, ReturnType<typeof setTimeout>>>>({});
+  const memoSaveAttemptRef = useRef<Record<MemoTab, number>>({ 업무: 0, 회의: 0, 개인: 0 });
+  const memoWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pickerRef       = useRef<HTMLDivElement>(null);
   const selectedDateRef = useRef<string>(selectedDate);
   const containerRef    = useRef<HTMLDivElement>(null);
@@ -276,45 +278,57 @@ export default function TodoMemo() {
   ];
   while (pickerCells.length % 7 !== 0) pickerCells.push(null);
 
-  // 메모 변경 (debounce 500ms → Supabase 저장)
+  // 메모 세 종류가 같은 DB 행을 사용하므로 저장·초기화 요청을 순서대로 실행한다.
+  const queueMemoWrite = (uid: string, tab: MemoTab, value: string) => {
+    const write = memoWriteQueueRef.current.then(() => upsertMemos(uid, { [MEMO_DB_KEYS[tab]]: value }));
+    memoWriteQueueRef.current = write.catch(() => {});
+    return write;
+  };
+
+  const setMemoStatus = (tab: MemoTab, status: SaveStatus) => {
+    setSaveStatuses((prev) => ({ ...prev, [tab]: status }));
+  };
+
+  const beginMemoAttempt = (tab: MemoTab) => {
+    clearTimeout(debounceRef.current[tab]);
+    clearTimeout(savedTimerRef.current[tab]);
+    return ++memoSaveAttemptRef.current[tab];
+  };
+
+  // 탭별로 마지막 입력을 예약하고, 다른 탭으로 이동해도 예약을 유지한다.
   const handleMemoChange = (value: string) => {
-    const saveAttempt = ++memoSaveAttemptRef.current;
-    setMemos((prev) => ({ ...prev, [memoTab]: value }));
-    setSaveStatus("saving");
-    if (debounceRef.current)   clearTimeout(debounceRef.current);
-    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-    debounceRef.current = setTimeout(async () => {
+    const tab = memoTab;
+    const saveAttempt = beginMemoAttempt(tab);
+    setMemos((prev) => ({ ...prev, [tab]: value }));
+    setMemoStatus(tab, "saving");
+    debounceRef.current[tab] = setTimeout(async () => {
       if (!userId) {
-        if (memoSaveAttemptRef.current === saveAttempt) setSaveStatus("idle");
+        if (memoSaveAttemptRef.current[tab] === saveAttempt) setMemoStatus(tab, "idle");
         return;
       }
       try {
-        await upsertMemos(userId, { [MEMO_DB_KEYS[memoTab]]: value });
-        if (memoSaveAttemptRef.current !== saveAttempt) return;
-        setSaveStatus("saved");
-        savedTimerRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
+        await queueMemoWrite(userId, tab, value);
+        if (memoSaveAttemptRef.current[tab] !== saveAttempt) return;
+        setMemoStatus(tab, "saved");
+        savedTimerRef.current[tab] = setTimeout(() => {
+          if (memoSaveAttemptRef.current[tab] === saveAttempt) setMemoStatus(tab, "idle");
+        }, 2000);
       } catch {
-        if (memoSaveAttemptRef.current === saveAttempt) setSaveStatus("idle");
+        if (memoSaveAttemptRef.current[tab] === saveAttempt) setMemoStatus(tab, "idle");
         toast.error(t("todo_memo_save_fail"));
       }
     }, 500);
   };
 
-  const handleTabChange = (tab: MemoTab) => {
-    memoSaveAttemptRef.current += 1;
-    setMemoTab(tab);
-    setSaveStatus("idle");
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-  };
+  const handleTabChange = (tab: MemoTab) => setMemoTab(tab);
 
   const clearMemo = () => setConfirmAction("memo");
   const doClearMemo = () => {
-    memoSaveAttemptRef.current += 1;
-    setMemos((prev) => ({ ...prev, [memoTab]: "" }));
-    if (userId) upsertMemos(userId, { [MEMO_DB_KEYS[memoTab]]: "" }).catch(() => { toast.error(t("todo_memo_clear_fail")); });
-    setSaveStatus("idle");
-    if (debounceRef.current)   clearTimeout(debounceRef.current);
-    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    const tab = memoTab;
+    beginMemoAttempt(tab);
+    setMemos((prev) => ({ ...prev, [tab]: "" }));
+    if (userId) queueMemoWrite(userId, tab, "").catch(() => { toast.error(t("todo_memo_clear_fail")); });
+    setMemoStatus(tab, "idle");
     setConfirmAction(null);
   };
 
