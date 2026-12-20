@@ -9,12 +9,14 @@ export interface ToastItem {
   id: string;
   type: ToastType;
   message: string;
+  scope?: string;
 }
 
 interface ToastContextValue {
   success: (msg: string) => void;
-  error:   (msg: string) => void;
+  error:   (msg: string, scope?: string) => void;
   info:    (msg: string) => void;
+  dismissScope: (scope: string) => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
@@ -23,10 +25,11 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const counterRef = useRef(0);
 
-  const add = useCallback((type: ToastType, message: string) => {
+  const add = useCallback((type: ToastType, message: string, scope?: string) => {
     const id = `toast-${++counterRef.current}`;
     setToasts((prev) => {
-      const next = [...prev, { id, type, message }];
+      const remaining = scope === undefined ? prev : prev.filter(toast => toast.scope !== scope);
+      const next = [...remaining, { id, type, message, scope }];
       return next.length > 3 ? next.slice(next.length - 3) : next;
     });
     setTimeout(() => {
@@ -38,10 +41,15 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const dismissScope = useCallback((scope: string) => {
+    setToasts(prev => prev.some(toast => toast.scope === scope) ? prev.filter(toast => toast.scope !== scope) : prev);
+  }, []);
+
   const value: ToastContextValue = {
     success: (msg) => add("success", msg),
-    error:   (msg) => add("error",   msg),
+    error:   (msg, scope) => add("error", msg, scope),
     info:    (msg) => add("info",    msg),
+    dismissScope,
   };
 
   return (

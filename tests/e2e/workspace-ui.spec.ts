@@ -677,3 +677,278 @@ test("다른 탭의 저장 실패가 현재 탭의 저장 완료와 다음 저�
     releaseFailure();
   }
 });
+
+test("메모 저장 대기 중 페이지를 이동하고 돌아와도 최신 입력이 마지막에 저장된다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/rest/v1/memos?**", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = route.request().postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    if (patch.work_memo === "지연 업무") await delayed;
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    const meeting = page.getByRole("button", { name: "회의 메모", exact: true });
+    const saved = page.getByText("방금 저장됨 ✓", { exact: true });
+    await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+    await page.clock.install();
+    await memo.fill("지연 업무");
+    await page.clock.runFor(500);
+    await expect.poll(() => writes).toEqual([{ work_memo: "지연 업무" }]);
+    await meeting.click();
+    await memo.fill("이전 회의");
+    await page.clock.runFor(500);
+    await expect.poll(() => writes).toHaveLength(1);
+    await page.locator('nav a[href="/"]').first().click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.locator("#worky-greeting")).toHaveText(greeting);
+    await page.locator('nav a[href="/todo"]').first().click();
+    await expect(page).toHaveURL(/\/todo$/);
+    await expect(memo).toHaveValue("지연 업무");
+    await meeting.click();
+    await expect(memo).toHaveValue("이전 회의");
+    await memo.fill("최신 회의");
+    await page.clock.runFor(500);
+    // A remounted component must still wait for the original request.
+    await expect(page.getByText("저장 중...", { exact: true })).toBeVisible();
+    expect(writes).toEqual([{ work_memo: "지연 업무" }]);
+    release();
+    await expect(saved).toBeVisible();
+    await expect.poll(() => memos.meeting_memo).toBe("최신 회의");
+    expect(writes).toEqual([{ work_memo: "지연 업무" }, { meeting_memo: "최신 회의" }]);
+    await page.reload();
+    await meeting.click();
+    await expect(memo).toHaveValue("최신 회의");
+  } finally {
+    release();
+  }
+});
+
+test("다른 탭의 저장에 막힌 메모 초기화는 실제 완료까지 저장 중으로 표시한다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/rest/v1/memos?**", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = route.request().postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    if (patch.work_memo === "지연 업무") await delayed;
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+    await memo.fill("지연 업무");
+    await expect.poll(() => writes).toEqual([{ work_memo: "지연 업무" }]);
+    await page.getByRole("button", { name: "회의 메모", exact: true }).click();
+    await page.getByRole("button", { name: "메모 전체 삭제" }).click();
+    await page.getByRole("button", { name: "삭제", exact: true }).click();
+    await expect(memo).toHaveValue("");
+    await expect(page.getByText("저장 중...", { exact: true })).toBeVisible();
+    await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toHaveCount(0);
+    expect(writes).toHaveLength(1);
+    expect(memos.meeting_memo).toBe("기존 회의");
+    await page.getByRole("button", { name: "개인 메모", exact: true }).click();
+    await expect(page.getByText("저장 중...", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "회의 메모", exact: true }).click();
+    release();
+    await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+    expect(memos.meeting_memo).toBe("");
+    expect(memos.personal_memo).toBe("기존 개인");
+  } finally {
+    release();
+  }
+});
+
+test("메모 초기화 실패 후 이전 내용 복원 및 재시도", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "복원할 메모", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  let clearAttempts = 0;
+  await page.route("**/rest/v1/memos?**", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = route.request().postDataJSON();
+    expect(userId).toBeTruthy();
+    expect(patch).toEqual({ work_memo: "" });
+    if (++clearAttempts === 1) return route.fulfill({ status: 400, json: { message: "forced clear failure" } });
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  await page.goto("/todo");
+  const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  const clear = async () => {
+    await page.getByRole("button", { name: "메모 전체 삭제" }).click();
+    await page.getByRole("button", { name: "삭제", exact: true }).click();
+  };
+  await expect(memo).toHaveValue("복원할 메모", { timeout: 20_000 });
+  await clear();
+  await expect(page.getByText("메모 초기화에 실패했습니다.", { exact: true })).toBeVisible();
+  await expect(memo).toHaveValue("복원할 메모");
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toHaveCount(0);
+  expect(memos.work_memo).toBe("복원할 메모");
+  await clear();
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  await expect(page.getByText("메모 초기화에 실패했습니다.", { exact: true })).toHaveCount(0);
+  await expect(memo).toHaveValue("");
+  expect(clearAttempts).toBe(2);
+  expect(memos.work_memo).toBe("");
+});
+
+test("메모 초기화 응답을 기다리는 중에 입력하면 최신 입력이 저장된다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/rest/v1/memos?**", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = route.request().postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    if (patch.work_memo === "") {
+      await delayed;
+      return route.fulfill({ status: 400, json: { message: "superseded clear failed" } });
+    }
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+    const time = new Date("2026-09-27T09:00:00+09:00");
+    await page.clock.install({ time });
+    await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    await page.getByRole("button", { name: "메모 전체 삭제" }).click({ force: true });
+    await page.getByRole("button", { name: "삭제", exact: true }).click({ force: true });
+    await expect.poll(() => writes).toEqual([{ work_memo: "" }]);
+    await memo.fill("초기화 후 새 입력", { force: true });
+    await page.clock.runFor(500);
+    await expect(page.getByText("저장 중...", { exact: true })).toBeVisible();
+    expect(writes).toHaveLength(1);
+    release();
+    await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+    await expect(page.getByText("메모 초기화에 실패했습니다.", { exact: true })).toHaveCount(0);
+    await expect(memo).toHaveValue("초기화 후 새 입력");
+    expect(writes).toEqual([{ work_memo: "" }, { work_memo: "초기화 후 새 입력" }]);
+    expect(memos.work_memo).toBe("초기화 후 새 입력");
+  } finally {
+    release();
+  }
+});
+
+test("같은 메모의 이전 저장 실패 알림이 최신 저장 성공과 겹치지 않는다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/rest/v1/memos?**", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = route.request().postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    if (patch.work_memo === "이전 입력") await delayed;
+    if (patch.work_memo === "이전 입력" || patch.work_memo === "실패 입력") {
+      return route.fulfill({ status: 400, json: { message: "forced save failure" } });
+    }
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    const failed = page.getByText("메모 저장에 실패했습니다.", { exact: true });
+    const saved = page.getByText("방금 저장됨 ✓", { exact: true });
+    await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+    const time = new Date("2026-09-27T09:00:00+09:00");
+    await page.clock.install({ time });
+    await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    await memo.fill("이전 입력", { force: true });
+    await page.clock.runFor(500);
+    await expect.poll(() => writes).toHaveLength(1);
+    await memo.fill("최신 입력", { force: true });
+    await page.clock.runFor(500);
+    release();
+    await expect(saved).toBeVisible();
+    await expect(failed).toHaveCount(0);
+    expect(memos.work_memo).toBe("최신 입력");
+    await memo.fill("실패 입력", { force: true });
+    await page.clock.runFor(500);
+    await expect(failed).toBeVisible();
+    await expect(saved).toHaveCount(0);
+    await expect(memo).toHaveValue("실패 입력");
+    await memo.fill("복구 입력", { force: true });
+    await expect(failed).toHaveCount(0);
+    await page.clock.runFor(500);
+    await expect(saved).toBeVisible();
+    expect(memos.work_memo).toBe("복구 입력");
+  } finally {
+    release();
+  }
+});
+
+test("로그아웃 시 대기 중인 메모 저장을 취소하고 재로그인의 입력을 보존한다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  let logouts = 0;
+  // Exercise the real browser sign-out lifecycle without revoking shared guest sessions.
+  await page.route("**/auth/v1/logout**", route => {
+    logouts += 1;
+    return route.fulfill({ status: 204 });
+  });
+  await page.route("**/rest/v1/memos?**", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
+    const { user_id: userId, ...patch } = route.request().postDataJSON();
+    expect(userId).toBeTruthy();
+    writes.push(patch);
+    if (patch.work_memo === "로그아웃 전 전송") await delayed;
+    Object.assign(memos, patch);
+    return route.fulfill({ status: 201, json: [] });
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    const meeting = page.getByRole("button", { name: "회의 메모", exact: true });
+    await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+    await page.clock.install();
+    await memo.fill("로그아웃 전 전송");
+    await page.clock.runFor(500);
+    await expect.poll(() => writes).toEqual([{ work_memo: "로그아웃 전 전송" }]);
+    await meeting.click();
+    await memo.fill("로그아웃 전 대기");
+    await page.clock.runFor(500);
+    expect(writes).toHaveLength(1);
+    await page.getByRole("button", { name: "로그아웃", exact: true }).click();
+    await expect(page).toHaveURL(/\/login$/);
+    expect(logouts).toBe(1);
+    release();
+    await page.getByRole("button", { name: "게스트로 체험하기" }).click();
+    await expect(page.locator("#worky-greeting")).toHaveText(greeting, { timeout: 20_000 });
+    await page.locator('nav a[href="/todo"]').first().click();
+    await meeting.click();
+    await expect(memo).toHaveValue("기존 회의");
+    await memo.fill("재로그인 후 입력");
+    await page.clock.runFor(500);
+    await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+    expect(writes).toEqual([{ work_memo: "로그아웃 전 전송" }, { meeting_memo: "재로그인 후 입력" }]);
+    expect(memos.meeting_memo).toBe("재로그인 후 입력");
+  } finally {
+    release();
+  }
+});

@@ -7,7 +7,7 @@ import ConfirmModal from "./ConfirmModal";
 import { IconTrash, IconChevronLeft, IconChevronRight } from "@tabler/icons-react";
 import { createClient } from "@/lib/supabase/client";
 import { getTodos, upsertTodos, getPastTodoRows, updateTodoInRow, getRowsByOriginalId, deleteTodoFromRow } from "@/lib/db/todos";
-import { getMemos, upsertMemos } from "@/lib/db/memos";
+import { EMPTY_MEMOS, getMemoAutosave, type MemoField } from "@/lib/memoAutosave";
 import { useToast } from "@/contexts/ToastContext";
 import { useLocale } from "@/lib/i18n/LocaleContext";
 import { tFormat } from "@/lib/i18n/translations";
@@ -24,7 +24,6 @@ interface Todo {
 }
 
 type MemoTab = "업무" | "회의" | "개인";
-type SaveStatus = "idle" | "saving" | "saved";
 
 const MEMO_TABS: { id: MemoTab; labelKey: TranslationKey }[] = [
   { id: "업무", labelKey: "todo_tab_memo_work" },
@@ -32,11 +31,15 @@ const MEMO_TABS: { id: MemoTab; labelKey: TranslationKey }[] = [
   { id: "개인", labelKey: "todo_tab_memo_personal" },
 ];
 
-const MEMO_DB_KEYS: Record<MemoTab, "work_memo" | "meeting_memo" | "personal_memo"> = {
+const MEMO_DB_KEYS: Record<MemoTab, MemoField> = {
   업무: "work_memo",
   회의: "meeting_memo",
   개인: "personal_memo",
 };
+
+function memoToastScope(userId: string, field: MemoField) {
+  return `memo:${userId}:${field}`;
+}
 
 const LEFT_RATIO_KEY = "todoMemoLeftRatio";
 const MIN_RATIO = 0.4;
@@ -113,6 +116,42 @@ async function doCarryoverAsync(
 }
 
 export default function TodoMemo() {
+  const [auth, setAuth] = useState<{ userId: string | null | undefined; version: number }>({ userId: undefined, version: 0 });
+  const { dismissScope } = useToast();
+
+  useEffect(() => {
+    const supabase = createClient();
+    let active = true;
+    let authVersion = 0;
+    let previousUser: string | null | undefined;
+    const updateUser = (uid: string | null) => {
+      if (previousUser && previousUser !== uid) {
+        for (const field of Object.values(MEMO_DB_KEYS)) dismissScope(memoToastScope(previousUser, field));
+      }
+      previousUser = uid;
+      setAuth(previous => previous.userId === uid ? previous : { userId: uid, version: previous.version + 1 });
+    };
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active || event === "INITIAL_SESSION") return;
+      authVersion += 1;
+      updateUser(session?.user.id ?? null);
+    });
+    supabase.auth.getUser().then(({ data }) => {
+      if (active && authVersion === 0) updateUser(data.user?.id ?? null);
+    }).catch(() => {
+      if (active && authVersion === 0) updateUser(null);
+    });
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [dismissScope]);
+
+  // Reset account-specific component state when authentication changes.
+  return <TodoMemoContent key={auth.version} userId={auth.userId} />;
+}
+
+function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
   const unusedTestVariable = "이건 안 쓰이는 변수예요";
   try {
     JSON.parse("invalid json for test");
@@ -127,11 +166,9 @@ export default function TodoMemo() {
   const [input,        setInput]        = useState("");
   const [memoTab,        setMemoTab]        = useState<MemoTab>("업무");
   const [confirmAction,  setConfirmAction]  = useState<"memo" | "completed" | null>(null);
-  const [memos,        setMemos]        = useState<Record<MemoTab, string>>({ 업무: "", 회의: "", 개인: "" });
-  const [saveStatuses, setSaveStatuses] = useState<Record<MemoTab, SaveStatus>>({ 업무: "idle", 회의: "idle", 개인: "idle" });
-  const saveStatus = saveStatuses[memoTab];
+  const [memoSnapshot, setMemoSnapshot] = useState(EMPTY_MEMOS);
+  const { value: memoValue, status: saveStatus } = memoSnapshot[MEMO_DB_KEYS[memoTab]];
   const [hydrated,     setHydrated]     = useState(false);
-  const [userId,       setUserId]       = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(todayKey);
 
   // 커스텀 날짜 피커
@@ -145,10 +182,7 @@ export default function TodoMemo() {
   const [isLargeScreen, setIsLargeScreen] = useState(false);
 
   const inputRef        = useRef<HTMLInputElement>(null);
-  const debounceRef     = useRef<Partial<Record<MemoTab, ReturnType<typeof setTimeout>>>>({});
-  const savedTimerRef   = useRef<Partial<Record<MemoTab, ReturnType<typeof setTimeout>>>>({});
-  const memoSaveAttemptRef = useRef<Record<MemoTab, number>>({ 업무: 0, 회의: 0, 개인: 0 });
-  const memoWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const memoStoreRef    = useRef<ReturnType<typeof getMemoAutosave> | null>(null);
   const pickerRef       = useRef<HTMLDivElement>(null);
   const selectedDateRef = useRef<string>(selectedDate);
   const containerRef    = useRef<HTMLDivElement>(null);
@@ -219,26 +253,28 @@ export default function TodoMemo() {
 
   // 초기 로드
   useEffect(() => {
-    const supabase = createClient();
-    supabase.auth.getUser().then(async ({ data }) => {
-      const uid = data.user?.id ?? null;
-      setUserId(uid);
-      if (uid) {
-        const today = todayKey();
-        let todayTodos = await getTodos(uid, today);
-        todayTodos = await doCarryoverAsync(uid, today, todayTodos);
+    if (userId === undefined) return;
+    if (!userId) { setHydrated(true); return; }
+    let active = true;
+    const store = getMemoAutosave(userId);
+    memoStoreRef.current = store;
+    const unsubscribe = store.subscribe(setMemoSnapshot);
+    const today = todayKey();
+    const loadTodos = getTodos(userId, today).then(todayTodos =>
+      active ? doCarryoverAsync(userId, today, todayTodos) : todayTodos
+    );
+    Promise.all([loadTodos, store.ready]).then(([todayTodos]) => {
+      if (active) {
         setTodos(todayTodos);
-
-        const memoData = await getMemos(uid);
-        setMemos({
-          업무: memoData.work_memo     ?? "",
-          회의: memoData.meeting_memo  ?? "",
-          개인: memoData.personal_memo ?? "",
-        });
+        setHydrated(true);
       }
-      setHydrated(true);
     });
-  }, []);
+    return () => {
+      active = false;
+      memoStoreRef.current = null;
+      unsubscribe();
+    };
+  }, [userId]);
 
   // 할 일 저장 (Supabase)
   useEffect(() => {
@@ -278,57 +314,24 @@ export default function TodoMemo() {
   ];
   while (pickerCells.length % 7 !== 0) pickerCells.push(null);
 
-  // 메모 세 종류가 같은 DB 행을 사용하므로 저장·초기화 요청을 순서대로 실행한다.
-  const queueMemoWrite = (uid: string, tab: MemoTab, value: string) => {
-    const write = memoWriteQueueRef.current.then(() => upsertMemos(uid, { [MEMO_DB_KEYS[tab]]: value }));
-    memoWriteQueueRef.current = write.catch(() => {});
-    return write;
-  };
-
-  const setMemoStatus = (tab: MemoTab, status: SaveStatus) => {
-    setSaveStatuses((prev) => ({ ...prev, [tab]: status }));
-  };
-
-  const beginMemoAttempt = (tab: MemoTab) => {
-    clearTimeout(debounceRef.current[tab]);
-    clearTimeout(savedTimerRef.current[tab]);
-    return ++memoSaveAttemptRef.current[tab];
-  };
-
-  // 탭별로 마지막 입력을 예약하고, 다른 탭으로 이동해도 예약을 유지한다.
   const handleMemoChange = (value: string) => {
-    const tab = memoTab;
-    const saveAttempt = beginMemoAttempt(tab);
-    setMemos((prev) => ({ ...prev, [tab]: value }));
-    setMemoStatus(tab, "saving");
-    debounceRef.current[tab] = setTimeout(async () => {
-      if (!userId) {
-        if (memoSaveAttemptRef.current[tab] === saveAttempt) setMemoStatus(tab, "idle");
-        return;
-      }
-      try {
-        await queueMemoWrite(userId, tab, value);
-        if (memoSaveAttemptRef.current[tab] !== saveAttempt) return;
-        setMemoStatus(tab, "saved");
-        savedTimerRef.current[tab] = setTimeout(() => {
-          if (memoSaveAttemptRef.current[tab] === saveAttempt) setMemoStatus(tab, "idle");
-        }, 2000);
-      } catch {
-        if (memoSaveAttemptRef.current[tab] === saveAttempt) setMemoStatus(tab, "idle");
-        toast.error(t("todo_memo_save_fail"));
-      }
-    }, 500);
+    if (!userId) return;
+    const field = MEMO_DB_KEYS[memoTab];
+    const scope = memoToastScope(userId, field);
+    toast.dismissScope(scope);
+    memoStoreRef.current?.edit(field, value, () => toast.error(t("todo_memo_save_fail"), scope));
   };
 
   const handleTabChange = (tab: MemoTab) => setMemoTab(tab);
 
   const clearMemo = () => setConfirmAction("memo");
   const doClearMemo = () => {
-    const tab = memoTab;
-    beginMemoAttempt(tab);
-    setMemos((prev) => ({ ...prev, [tab]: "" }));
-    if (userId) queueMemoWrite(userId, tab, "").catch(() => { toast.error(t("todo_memo_clear_fail")); });
-    setMemoStatus(tab, "idle");
+    if (userId) {
+      const field = MEMO_DB_KEYS[memoTab];
+      const scope = memoToastScope(userId, field);
+      toast.dismissScope(scope);
+      memoStoreRef.current?.clear(field, () => toast.error(t("todo_memo_clear_fail"), scope));
+    }
     setConfirmAction(null);
   };
 
@@ -665,8 +668,12 @@ export default function TodoMemo() {
               {saveStatus === "saved" && (
                 <span className="text-xs text-emerald-500 font-medium">{t("todo_memo_saved")}</span>
               )}
+              {saveStatus === "failed" && (
+                <span className="text-xs text-red-500 font-medium">{t("todo_memo_failed")}</span>
+              )}
               <button
                 onClick={clearMemo}
+                disabled={!userId}
                 aria-label={t("todo_memo_clear_aria")}
                 className="p-1 rounded-lg text-slate-500 dark:text-zinc-400 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-400 transition-colors"
               >
@@ -693,14 +700,15 @@ export default function TodoMemo() {
           </div>
 
           <textarea
-            value={memos[memoTab]}
+            value={memoValue}
             onChange={(e) => handleMemoChange(e.target.value)}
+            disabled={!userId}
             placeholder={t("todo_memo_placeholder")}
             className="flex-1 min-h-[200px] px-4 py-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm text-slate-800 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 resize-none focus:outline-none focus:ring-2 focus:ring-[#6C63FF]/40 transition"
           />
 
           <p className="text-xs text-slate-500 dark:text-zinc-400 text-right">
-            {memos[memoTab].length}자
+            {memoValue.length}자
           </p>
         </div>
       </div>
