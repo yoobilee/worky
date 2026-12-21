@@ -7,7 +7,7 @@ import ConfirmModal from "./ConfirmModal";
 import { IconTrash, IconChevronLeft, IconChevronRight } from "@tabler/icons-react";
 import { createClient } from "@/lib/supabase/client";
 import { getTodos, upsertTodos, getPastTodoRows, updateTodoInRow, getRowsByOriginalId, deleteTodoFromRow } from "@/lib/db/todos";
-import { EMPTY_MEMOS, getMemoAutosave, type MemoField } from "@/lib/memoAutosave";
+import { EMPTY_MEMOS, getMemoAutosave, hasMemoAutosave, type MemoField } from "@/lib/memoAutosave";
 import { useToast } from "@/contexts/ToastContext";
 import { useLocale } from "@/lib/i18n/LocaleContext";
 import { tFormat } from "@/lib/i18n/translations";
@@ -128,11 +128,14 @@ export default function TodoMemo() {
       if (previousUser && previousUser !== uid) {
         for (const field of Object.values(MEMO_DB_KEYS)) dismissScope(memoToastScope(previousUser, field));
       }
+      // A verified account mismatch can dispose its store before an auth
+      // notification arrives. Reconnect the editor if that account recovers.
+      const reconnect = uid !== null && previousUser === uid && !hasMemoAutosave(uid);
       previousUser = uid;
-      setAuth(previous => previous.userId === uid ? previous : { userId: uid, version: previous.version + 1 });
+      setAuth(previous => previous.userId === uid && !reconnect ? previous : { userId: uid, version: previous.version + 1 });
     };
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (!active || event === "INITIAL_SESSION") return;
+      if (!active || event === "INITIAL_SESSION" || (event !== "SIGNED_OUT" && !session)) return;
       authVersion += 1;
       updateUser(session?.user.id ?? null);
     });
@@ -167,7 +170,7 @@ function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
   const [memoTab,        setMemoTab]        = useState<MemoTab>("업무");
   const [confirmAction,  setConfirmAction]  = useState<"memo" | "completed" | null>(null);
   const [memoSnapshot, setMemoSnapshot] = useState(EMPTY_MEMOS);
-  const { value: memoValue, status: saveStatus } = memoSnapshot[MEMO_DB_KEYS[memoTab]];
+  const { value: memoValue, status: saveStatus, loaded: memoLoaded, serverValue } = memoSnapshot[MEMO_DB_KEYS[memoTab]];
   const [hydrated,     setHydrated]     = useState(false);
   const [selectedDate, setSelectedDate] = useState<string>(todayKey);
 
@@ -263,7 +266,7 @@ function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
     const loadTodos = getTodos(userId, today).then(todayTodos =>
       active ? doCarryoverAsync(userId, today, todayTodos) : todayTodos
     );
-    Promise.all([loadTodos, store.ready]).then(([todayTodos]) => {
+    loadTodos.then(todayTodos => {
       if (active) {
         setTodos(todayTodos);
         setHydrated(true);
@@ -320,6 +323,16 @@ function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
     const scope = memoToastScope(userId, field);
     toast.dismissScope(scope);
     memoStoreRef.current?.edit(field, value, () => toast.error(t("todo_memo_save_fail"), scope));
+  };
+
+  const retryMemo = (reapply = false) => {
+    if (!userId) return;
+    const field = MEMO_DB_KEYS[memoTab];
+    const scope = memoToastScope(userId, field);
+    toast.dismissScope(scope);
+    const onFailure = () => toast.error(t("todo_memo_save_fail"), scope);
+    if (reapply) memoStoreRef.current?.reapply(field, onFailure);
+    else memoStoreRef.current?.retry(field, onFailure);
   };
 
   const handleTabChange = (tab: MemoTab) => setMemoTab(tab);
@@ -671,7 +684,7 @@ function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
               {saveStatus === "failed" && (
                 <>
                   <span className="text-xs text-red-500 font-medium">{t("todo_memo_failed")}</span>
-                  <button type="button" onClick={() => handleMemoChange(memoValue)} disabled={!userId}
+                  <button type="button" onClick={() => retryMemo()} disabled={!userId}
                     className="text-xs text-(--wk-accent) underline underline-offset-2">
                     {t("todo_memo_retry")}
                   </button>
@@ -679,7 +692,7 @@ function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
               )}
               <button
                 onClick={clearMemo}
-                disabled={!userId}
+                disabled={!userId || !memoLoaded || saveStatus === "conflict"}
                 aria-label={t("todo_memo_clear_aria")}
                 className="p-1 rounded-lg text-slate-500 dark:text-zinc-400 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-400 transition-colors"
               >
@@ -705,10 +718,21 @@ function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
             ))}
           </div>
 
+          {saveStatus === "conflict" && (
+            <div role="status" className="rounded-lg border border-amber-400/60 p-3 text-xs space-y-2">
+              <p className="font-medium text-amber-700 dark:text-amber-300">{t("todo_memo_conflict")}</p>
+              <p>{t("todo_memo_server_value")}</p>
+              <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-100 dark:bg-zinc-800 p-2">{serverValue || t("todo_memo_empty")}</pre>
+              <div className="flex flex-wrap gap-3">
+                <button type="button" onClick={() => retryMemo(true)} className="text-(--wk-accent) underline">{t("todo_memo_reapply")}</button>
+                <button type="button" onClick={() => memoStoreRef.current?.useServer(MEMO_DB_KEYS[memoTab])} className="underline">{t("todo_memo_use_server")}</button>
+              </div>
+            </div>
+          )}
           <textarea
             value={memoValue}
             onChange={(e) => handleMemoChange(e.target.value)}
-            disabled={!userId}
+            disabled={!userId || !memoLoaded}
             placeholder={t("todo_memo_placeholder")}
             className="flex-1 min-h-[200px] px-4 py-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm text-slate-800 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 resize-none focus:outline-none focus:ring-2 focus:ring-[#6C63FF]/40 transition"
           />

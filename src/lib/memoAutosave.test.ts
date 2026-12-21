@@ -1,368 +1,360 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
-import { getMemoAutosave } from "./memoAutosave";
+import { fieldVersion, type MemoField, type MemoRow, type MemoVersion } from "./db/memos";
+import { getMemoAutosave, hasMemoAutosave, MEMO_REQUEST_TIMEOUT } from "./memoAutosave";
 
-const { getMemos, getMemoVersion, upsertMemos, getSession, onAuthStateChange } = vi.hoisted(() => ({
-  getMemos: vi.fn(),
-  getMemoVersion: vi.fn(),
-  upsertMemos: vi.fn(),
-  getSession: vi.fn(),
-  onAuthStateChange: vi.fn(),
+const { getMemoRow, writeMemoField, getSession, onAuthStateChange } = vi.hoisted(() => ({
+  getMemoRow: vi.fn(), writeMemoField: vi.fn(), getSession: vi.fn(), onAuthStateChange: vi.fn(),
 }));
-vi.mock("./db/memos", () => ({ getMemos, getMemoVersion, upsertMemos }));
+vi.mock("./db/memos", async importOriginal => ({ ...await importOriginal<typeof import("./db/memos")>(), getMemoRow, writeMemoField }));
 vi.mock("@/lib/supabase/client", () => ({ createClient: () => ({ auth: { getSession, onAuthStateChange } }) }));
 
 type AuthListener = (event: AuthChangeEvent, session: Session | null) => void;
 const listeners = new Set<AuthListener>();
 const releases: (() => void)[] = [];
+const rows = new Map<string, MemoRow>();
 let currentUser: string | null;
-const version = { id: "memo-row", updated_at: "2026-12-21T00:00:00Z" };
 
-function writes() {
-  return upsertMemos.mock.calls.map(([userId, patch]) => [userId, patch]);
+function row(userId: string, work = "existing"): MemoRow {
+  return { id: `row-${userId}`, work_memo: work, meeting_memo: "meeting", personal_memo: "personal",
+    work_memo_version: "w0", meeting_memo_version: "m0", personal_memo_version: "p0",
+    work_memo_mutation: null, meeting_memo_mutation: null, personal_memo_mutation: null };
 }
-
-function session(userId: string | null) {
-  return userId ? { user: { id: userId } } as Session : null;
-}
-
-function changeUser(userId: string | null) {
+function session(userId: string | null) { return userId ? { user: { id: userId } } as Session : null; }
+function emit(event: AuthChangeEvent, userId: string | null) {
   currentUser = userId;
-  for (const listener of [...listeners]) listener(userId ? "SIGNED_IN" : "SIGNED_OUT", session(userId));
+  for (const listener of [...listeners]) listener(event, session(userId));
 }
-
-function acquire(userId: string) {
+function changeUser(userId: string | null) { emit(userId ? "SIGNED_IN" : "SIGNED_OUT", userId); }
+function acquire(userId = "user-a") {
   const store = getMemoAutosave(userId);
   const release = store.subscribe(() => {});
   releases.push(release);
   return { store, release };
 }
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>(done => { resolve = done; });
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+function current(userId: string, field: MemoField) { return fieldVersion(rows.get(userId) ?? null, field); }
+function remote(field: MemoField, value: string, userId = "user-a") {
+  const record = rows.get(userId)!;
+  record[field] = value;
+  record[`${field}_version`] = crypto.randomUUID();
+  record[`${field}_mutation`] = null;
+}
+type WriteArgs = [string, MemoField, string, MemoVersion, string, AbortSignal];
+function applyWrite(userId: string, field: MemoField, value: string, base: MemoVersion, mutation: string, _signal: AbortSignal) {
+  let record = rows.get(userId);
+  const latest = current(userId, field);
+  if (latest.id !== base.id || latest.revision !== base.revision) return null;
+  if (!record) {
+    record = { id: `row-${userId}`, work_memo: "", meeting_memo: "", personal_memo: "",
+      work_memo_version: null, meeting_memo_version: null, personal_memo_version: null,
+      work_memo_mutation: null, meeting_memo_mutation: null, personal_memo_mutation: null };
+    rows.set(userId, record);
+  }
+  record[field] = value;
+  record[`${field}_version`] = crypto.randomUUID();
+  record[`${field}_mutation`] = mutation;
+  return fieldVersion(record, field);
+}
+function writes() { return writeMemoField.mock.calls.map(([userId, field, value]) => [userId, field, value]); }
+const tick = (ms = 500) => vi.advanceTimersByTimeAsync(ms);
 
 beforeEach(() => {
   vi.useFakeTimers();
   currentUser = "user-a";
-  getMemos.mockResolvedValue({ work_memo: "existing", meeting_memo: "meeting", personal_memo: "personal" });
-  getMemoVersion.mockResolvedValue(version);
-  upsertMemos.mockResolvedValue(true);
+  rows.set("user-a", row("user-a"));
+  rows.set("user-b", row("user-b", "private B"));
+  getMemoRow.mockImplementation(async (userId: string) => rows.has(userId) ? { ...rows.get(userId)! } : null);
+  writeMemoField.mockImplementation(async (...args: WriteArgs) => applyWrite(...args));
   getSession.mockImplementation(async () => ({ data: { session: session(currentUser) }, error: null }));
   onAuthStateChange.mockImplementation((callback: AuthListener) => {
     listeners.add(callback);
     return { data: { subscription: { unsubscribe: () => listeners.delete(callback) } } };
   });
 });
-
 afterEach(async () => {
   changeUser(null);
   for (const release of releases.splice(0)) release();
   await vi.runAllTimersAsync();
   expect(listeners.size).toBe(0);
+  rows.clear();
   vi.resetAllMocks();
   vi.useRealTimers();
 });
 
-describe("memo autosave lifecycle", () => {
-  it("keeps pending values and ordering on remount, then releases the idle store", async () => {
-    const delayed = deferred();
-    upsertMemos.mockImplementationOnce(async () => { await delayed.promise; return true; });
-    const { store, release } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "slow work", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    store.edit("meeting_memo", "old meeting", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
+describe("memo autosave lifecycle and field conflicts", () => {
+  it("keeps same-field ordering on remount and releases an idle store", async () => {
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => { await stalled.promise; return applyWrite(...args); });
+    const { store, release } = acquire(); await store.ready;
+    store.edit("work_memo", "first", vi.fn()); await tick();
+    store.edit("work_memo", "obsolete", vi.fn()); await tick();
     release();
-    const next = acquire("user-a");
-    expect(next.store).toBe(store);
-    expect(next.store.getSnapshot().meeting_memo).toMatchObject({ value: "old meeting", status: "saving" });
-    next.store.edit("meeting_memo", "new meeting", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(writes()).toEqual([["user-a", { work_memo: "slow work" }]]);
-    delayed.resolve();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(writes()).toEqual([
-      ["user-a", { work_memo: "slow work" }],
-      ["user-a", { meeting_memo: "new meeting" }],
-    ]);
-    expect(next.store.getSnapshot().meeting_memo).toMatchObject({ value: "new meeting", status: "saved" });
-    next.release();
-    expect(listeners.size).toBe(0);
-    const fresh = acquire("user-a");
-    expect(fresh.store).not.toBe(store);
-    await fresh.store.ready;
+    const next = acquire(); expect(next.store).toBe(store);
+    expect(store.getSnapshot().work_memo).toMatchObject({ value: "obsolete", status: "saving" });
+    store.edit("work_memo", "latest", vi.fn()); await tick();
+    expect(writes()).toEqual([["user-a", "work_memo", "first"]]);
+    stalled.resolve(); await tick(0);
+    expect(writes()).toEqual([["user-a", "work_memo", "first"], ["user-a", "work_memo", "latest"]]);
+    expect(current("user-a", "work_memo").value).toBe("latest");
+    expect(store.getSnapshot().work_memo.status).toBe("saved");
+    next.release(); expect(listeners.size).toBe(0);
+    expect(acquire().store).not.toBe(store);
   });
 
-  it("cancels a pending debounce when the same field is cleared after remount", async () => {
-    const { store, release } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "pending", vi.fn());
-    release();
-    const next = acquire("user-a");
-    next.store.clear("work_memo", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(writes()).toEqual([["user-a", { work_memo: "" }]]);
-    expect(next.store.getSnapshot().work_memo).toMatchObject({ value: "", status: "saved" });
+  it("cancels a pending edit when the same field is cleared after remount", async () => {
+    const { store, release } = acquire(); await store.ready;
+    store.edit("work_memo", "pending", vi.fn()); release();
+    acquire().store.clear("work_memo", vi.fn()); await tick();
+    expect(writes()).toEqual([["user-a", "work_memo", ""]]);
+    expect(store.getSnapshot().work_memo).toMatchObject({ value: "", status: "saved" });
   });
 
-  it("cancels unsent work on logout even when the page is unmounted", async () => {
+  it("cancels unsent work and discards failed drafts on actual logout", async () => {
     const failure = vi.fn();
-    const { store, release } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "logged out draft", failure);
-    release();
-    changeUser(null);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(upsertMemos).not.toHaveBeenCalled();
-    expect(failure).not.toHaveBeenCalled();
-    expect(listeners.size).toBe(0);
+    const { store, release } = acquire(); await store.ready;
+    store.edit("work_memo", "logged out draft", failure); release();
+    changeUser(null); await tick();
+    expect(writeMemoField).not.toHaveBeenCalled(); expect(failure).not.toHaveBeenCalled();
+    expect(store.getSnapshot().work_memo.value).toBe(""); expect(listeners.size).toBe(0);
   });
 
-  it("isolates another user and retains ordering if the original user signs back in", async () => {
-    getMemos.mockImplementation(async (userId: string) => ({ work_memo: `stored ${userId}` }));
-    const delayed = deferred();
-    upsertMemos.mockImplementationOnce(async () => { await delayed.promise; return true; });
-    const oldFailure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "in flight", oldFailure);
-    await vi.advanceTimersByTimeAsync(500);
-    store.edit("meeting_memo", "queued old account", oldFailure);
-    await vi.advanceTimersByTimeAsync(500);
-    changeUser("user-b");
+  it("isolates accounts and a late old session cannot overwrite a re-login save", async () => {
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => { await stalled.promise; return applyWrite(...args); });
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "old session", vi.fn()); await tick();
+    store.edit("meeting_memo", "unsent private", vi.fn());
+    changeUser("user-b"); const other = acquire("user-b").store; await other.ready;
+    expect(other.getSnapshot().work_memo.value).toBe("private B");
+    other.edit("meeting_memo", "other account", vi.fn()); await tick();
+    changeUser("user-a"); const fresh = acquire().store; await fresh.ready;
+    fresh.edit("work_memo", "new login", vi.fn()); await tick();
+    stalled.resolve(); await tick(0);
+    expect(current("user-a", "work_memo").value).toBe("new login");
+    expect(current("user-a", "meeting_memo").value).toBe("meeting");
+    expect(current("user-b", "meeting_memo").value).toBe("other account");
     expect(store.getSnapshot().work_memo.value).toBe("");
-    const { store: other } = acquire("user-b");
-    await other.ready;
-    expect(other.getSnapshot().work_memo.value).toBe("stored user-b");
-    other.edit("meeting_memo", "other account", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(writes()).toEqual([
-      ["user-a", { work_memo: "in flight" }],
-      ["user-b", { meeting_memo: "other account" }],
-    ]);
-    changeUser("user-a");
-    const { store: signedBackIn } = acquire("user-a");
-    expect(signedBackIn).not.toBe(store);
-    delayed.resolve();
-    await signedBackIn.ready;
-    signedBackIn.edit("meeting_memo", "fresh account input", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(writes()).toEqual([
-      ["user-a", { work_memo: "in flight" }],
-      ["user-b", { meeting_memo: "other account" }],
-      ["user-a", { meeting_memo: "fresh account input" }],
-    ]);
-    expect(oldFailure).not.toHaveBeenCalled();
   });
 
-  it("does not dispatch an old request if authentication changed without a notification", async () => {
-    const failure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
+  it("does not dispatch if authentication changed without notification", async () => {
+    const { store } = acquire(); await store.ready;
     currentUser = "user-b";
-    store.edit("work_memo", "wrong account", failure);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(upsertMemos).not.toHaveBeenCalled();
-    expect(failure).not.toHaveBeenCalled();
-    expect(store.getSnapshot().work_memo).toMatchObject({ value: "", status: "idle" });
+    const failure = vi.fn(); store.edit("work_memo", "wrong account", failure); await tick();
+    expect(writeMemoField).not.toHaveBeenCalled(); expect(failure).not.toHaveBeenCalled();
+    expect(store.getSnapshot().work_memo.value).toBe("");
+    expect(hasMemoAutosave("user-a")).toBe(false);
+    changeUser("user-a");
+    const recovered = acquire().store; await recovered.ready;
+    expect(recovered).not.toBe(store);
+    recovered.edit("work_memo", "reconnected", vi.fn()); await tick();
+    expect(recovered.getSnapshot().work_memo.status).toBe("saved");
   });
 
-  it("cancels a request if logout occurs while session verification is pending", async () => {
+  it("does not dispatch if logout occurs during session verification", async () => {
+    const { store } = acquire(); await store.ready;
     const checked = deferred();
-    getSession.mockImplementationOnce(async () => {
-      await checked.promise;
-      return { data: { session: session("user-a") }, error: null };
-    });
-    const failure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "pending verification", failure);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(getSession).toHaveBeenCalledOnce();
-    changeUser(null);
-    checked.resolve();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(upsertMemos).not.toHaveBeenCalled();
-    expect(failure).not.toHaveBeenCalled();
+    getSession.mockImplementationOnce(async () => { await checked.promise; return { data: { session: session("user-a") }, error: null }; });
+    store.edit("work_memo", "pending verification", vi.fn()); await tick();
+    changeUser(null); checked.resolve(); await tick(0);
+    expect(writeMemoField).not.toHaveBeenCalled();
   });
 
   it("retains the original restore value when a pending clear is confirmed twice", async () => {
-    const delayed = deferred();
-    upsertMemos.mockImplementationOnce(async () => {
-      await delayed.promise;
-      throw new Error("clear failed");
-    });
-    const failure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.clear("work_memo", failure);
-    await vi.advanceTimersByTimeAsync(0);
-    store.clear("work_memo", failure);
-    delayed.resolve();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(writes()).toEqual([["user-a", { work_memo: "" }]]);
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async () => { await stalled.promise; throw Error("clear failed"); });
+    const { store } = acquire(); await store.ready;
+    const failure = vi.fn(); store.clear("work_memo", failure); await tick(0);
+    store.clear("work_memo", failure); stalled.resolve(); await tick(0);
+    expect(writes()).toEqual([["user-a", "work_memo", ""]]);
     expect(store.getSnapshot().work_memo).toMatchObject({ value: "existing", status: "failed" });
     expect(failure).toHaveBeenCalledOnce();
   });
 
-  it("skips a queued clear when a later edit replaces it", async () => {
-    const delayed = deferred();
-    upsertMemos.mockImplementationOnce(async () => { await delayed.promise; return true; });
-    const clearFailure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "slow work", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    store.clear("meeting_memo", clearFailure);
-    store.edit("meeting_memo", "after clear", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(store.getSnapshot().meeting_memo.status).toBe("saving");
-    delayed.resolve();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(writes()).toEqual([
-      ["user-a", { work_memo: "slow work" }],
-      ["user-a", { meeting_memo: "after clear" }],
-    ]);
-    expect(store.getSnapshot().meeting_memo).toMatchObject({ value: "after clear", status: "saved" });
-    expect(clearFailure).not.toHaveBeenCalled();
-  });
-
-  it("preserves an unsaved restore value and failed state on remount after a clear fails", async () => {
-    const delayed = deferred();
-    upsertMemos.mockImplementationOnce(async () => {
-      await delayed.promise;
-      throw new Error("clear failed while away");
-    });
-    const { store, release } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "unsaved draft", vi.fn());
-    store.clear("work_memo", vi.fn());
-    await vi.advanceTimersByTimeAsync(0);
-    release();
-    delayed.resolve();
-    await vi.advanceTimersByTimeAsync(0);
-    const next = acquire("user-a");
-    expect(next.store.getSnapshot().work_memo).toMatchObject({ value: "unsaved draft", status: "failed" });
-    next.store.edit("work_memo", "unsaved draft", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(next.store.getSnapshot().work_memo).toMatchObject({ value: "unsaved draft", status: "saved" });
-    next.release();
-    expect(listeners.size).toBe(0);
-  });
-
-  it("rereads the version after a conflict while the latest authenticated attempt is current", async () => {
-    const changedVersion = { ...version, updated_at: "2026-12-21T00:00:01Z" };
-    getMemoVersion.mockResolvedValueOnce(version).mockResolvedValueOnce(changedVersion);
-    upsertMemos.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    const failure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "latest", failure);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(upsertMemos.mock.calls).toEqual([
-      ["user-a", { work_memo: "latest" }, version],
-      ["user-a", { work_memo: "latest" }, changedVersion],
-    ]);
-    expect(store.getSnapshot().work_memo).toMatchObject({ value: "latest", status: "saved" });
+  it("a later edit supersedes a delayed clear without restoring obsolete text", async () => {
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async () => { await stalled.promise; throw Error("clear failed"); });
+    const { store } = acquire(); await store.ready;
+    const failure = vi.fn(); store.clear("work_memo", failure); await tick(0);
+    store.edit("work_memo", "after clear", vi.fn()); await tick(); stalled.resolve(); await tick(0);
+    expect(current("user-a", "work_memo").value).toBe("after clear");
+    expect(store.getSnapshot().work_memo).toMatchObject({ value: "after clear", status: "saved" });
     expect(failure).not.toHaveBeenCalled();
   });
 
-  it("retries the latest edit against the row created by a competing first insert", async () => {
-    getMemoVersion.mockResolvedValueOnce(null).mockResolvedValueOnce(version);
-    upsertMemos.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "latest first save", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(upsertMemos.mock.calls).toEqual([
-      ["user-a", { work_memo: "latest first save" }, null],
-      ["user-a", { work_memo: "latest first save" }, version],
-    ]);
-    expect(store.getSnapshot().work_memo).toMatchObject({ value: "latest first save", status: "saved" });
+  it("preserves unsaved restore text after failure while away and allows retry", async () => {
+    const { store, release } = acquire(); await store.ready;
+    writeMemoField.mockRejectedValueOnce(Error("clear failed"));
+    store.edit("work_memo", "unsaved draft", vi.fn()); store.clear("work_memo", vi.fn()); release(); await tick();
+    const next = acquire(); await store.ready;
+    expect(store.getSnapshot().work_memo).toMatchObject({ value: "unsaved draft", status: "failed" });
+    store.retry("work_memo", vi.fn()); await tick();
+    expect(current("user-a", "work_memo").value).toBe("unsaved draft");
+    next.release(); expect(listeners.size).toBe(0);
   });
 
-  it("does not retry a conflicted write after logout", async () => {
-    const delayed = deferred();
-    upsertMemos.mockImplementationOnce(async () => { await delayed.promise; return false; });
-    const failure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "old session", failure);
-    await vi.advanceTimersByTimeAsync(500);
-    changeUser(null);
-    delayed.resolve();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(upsertMemos).toHaveBeenCalledOnce();
-    expect(getMemoVersion).toHaveBeenCalledOnce();
-    expect(failure).not.toHaveBeenCalled();
+  it("does not rebase an older active draft over a remote same-field update", async () => {
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => { await stalled.promise; return applyWrite(...args); });
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "older draft", vi.fn()); await tick();
+    remote("work_memo", "newer remote"); stalled.resolve(); await tick(0);
+    expect(writeMemoField).toHaveBeenCalledOnce();
+    expect(current("user-a", "work_memo").value).toBe("newer remote");
+    expect(store.getSnapshot().work_memo).toMatchObject({ value: "older draft", status: "conflict", serverValue: "newer remote" });
+    store.edit("work_memo", "edited draft", vi.fn()); await tick();
+    expect(writeMemoField).toHaveBeenCalledOnce();
+    store.reapply("work_memo", vi.fn()); await tick(0);
+    expect(current("user-a", "work_memo").value).toBe("edited draft");
   });
 
-  it("bounds conflict retries and preserves the latest draft instead of reporting a false save", async () => {
-    upsertMemos.mockResolvedValue(false);
-    const failure = vi.fn();
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "latest", failure);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(upsertMemos).toHaveBeenCalledTimes(3);
-    expect(store.getSnapshot().work_memo).toMatchObject({ value: "latest", status: "failed" });
-    expect(failure).toHaveBeenCalledOnce();
-    upsertMemos.mockResolvedValue(true);
-    store.edit("work_memo", "latest", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
+  it("uses the version seen before debounce even if a remote field changes back to the same text", async () => {
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "older draft", vi.fn());
+    remote("work_memo", "changed"); remote("work_memo", "existing"); await tick();
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", serverValue: "existing", value: "older draft" });
+    remote("work_memo", "changed again"); store.reapply("work_memo", vi.fn()); await tick(0);
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", serverValue: "changed again", value: "older draft" });
+    store.useServer("work_memo"); await store.ready;
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "idle", value: "changed again" });
+  });
+
+  it("allows independent fields including competing first inserts without overriding the winner", async () => {
+    rows.delete("user-a");
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "first work", vi.fn()); store.edit("meeting_memo", "first meeting", vi.fn()); await tick();
+    expect(current("user-a", "work_memo").value).toBe("first work");
+    expect(current("user-a", "meeting_memo").value).toBe("first meeting");
+    expect(store.getSnapshot().meeting_memo.status).toBe("saved");
+  });
+
+  it("rejects a competing first insert of the same field", async () => {
+    rows.delete("user-a");
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "older first", vi.fn());
+    rows.set("user-a", row("user-a", "winner")); await tick();
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", value: "older first", serverValue: "winner" });
+    expect(writeMemoField).toHaveBeenCalledOnce();
+  });
+
+  it("confirms a lost response by mutation UUID without resending it", async () => {
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => { applyWrite(...args); throw Error("lost response"); });
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "committed", vi.fn()); await tick();
+    expect(writeMemoField).toHaveBeenCalledOnce();
+    expect(store.getSnapshot().work_memo.status).toBe("saved");
+    const original = writeMemoField.mock.calls[0] as WriteArgs;
+    expect(applyWrite(...original)).toBeNull();
+    store.edit("work_memo", "later", vi.fn()); await tick();
+    expect(current("user-a", "work_memo").value).toBe("later");
+    expect(applyWrite(...original)).toBeNull();
+  });
+
+  it("a stalled request does not block other fields and a late write cannot clobber the next save", async () => {
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => { await stalled.promise; return applyWrite(...args); });
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "stalled", vi.fn()); await tick();
+    store.edit("meeting_memo", "independent", vi.fn()); await tick();
+    expect(store.getSnapshot().meeting_memo.status).toBe("saved");
+    await tick(MEMO_REQUEST_TIMEOUT);
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "failed", value: "stalled" });
+    expect((writeMemoField.mock.calls[0] as WriteArgs)[5].aborted).toBe(true);
+    store.edit("work_memo", "recovered", vi.fn()); await tick();
+    stalled.resolve(); await tick(0);
+    expect(current("user-a", "work_memo").value).toBe("recovered");
     expect(store.getSnapshot().work_memo.status).toBe("saved");
   });
 
-  it("keeps at most one ready operation per memo during a long stalled request", async () => {
-    const delayed = deferred();
-    upsertMemos.mockImplementationOnce(async () => { await delayed.promise; return true; });
-    const { store } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "stalled", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    // Inspect the internal queue deliberately: counting actual network writes
-    // alone cannot detect retained superseded promises or failure callbacks.
-    const ready = Reflect.get(store, "readyWrites") as Map<string, { value: string; onFailure: () => void }>;
-    for (let index = 0; index < 50; index += 1) {
-      const failure = vi.fn();
-      store.edit("meeting_memo", `meeting ${index}`, failure);
-      expect(ready.size).toBe(0);
-      await vi.advanceTimersByTimeAsync(500);
-      expect(ready.size).toBe(1);
-      expect(ready.get("meeting_memo")).toMatchObject({ value: `meeting ${index}`, onFailure: failure });
-    }
-    store.edit("personal_memo", "personal latest", vi.fn());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(ready.size).toBe(2);
-    expect(upsertMemos).toHaveBeenCalledOnce();
-    delayed.resolve();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(writes()).toEqual([
-      ["user-a", { work_memo: "stalled" }],
-      ["user-a", { meeting_memo: "meeting 49" }],
-      ["user-a", { personal_memo: "personal latest" }],
-    ]);
-    expect(ready.size).toBe(0);
+  it("can follow its own timed-out predecessor already committed", async () => {
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => { applyWrite(...args); await stalled.promise; return null; });
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "uncertain", vi.fn()); await tick();
+    store.edit("work_memo", "newer local", vi.fn()); await tick(MEMO_REQUEST_TIMEOUT + 500);
+    expect(current("user-a", "work_memo").value).toBe("newer local");
+    expect(store.getSnapshot().work_memo.status).toBe("saved");
+    stalled.resolve(); await tick(0);
   });
 
-  it("discards an unmounted failed draft on account change", async () => {
-    upsertMemos.mockRejectedValueOnce(new Error("clear failed"));
-    const { store, release } = acquire("user-a");
-    await store.ready;
-    store.edit("work_memo", "private unsaved draft", vi.fn());
-    store.clear("work_memo", vi.fn());
-    release();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(store.getSnapshot().work_memo).toMatchObject({ value: "private unsaved draft", status: "failed" });
-    changeUser("user-b");
-    expect(store.getSnapshot().work_memo.value).toBe("");
-    expect(listeners.size).toBe(0);
-    const { store: other } = acquire("user-b");
-    await other.ready;
-    expect(other.getSnapshot().work_memo).toMatchObject({ value: "existing", status: "idle" });
+  it("does not follow a lost-response mutation after an intervening remote edit", async () => {
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => {
+      applyWrite(...args);
+      remote("work_memo", "remote latest");
+      throw Error("response lost");
+    });
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "older local", vi.fn()); await tick();
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", serverValue: "remote latest", value: "older local" });
+    expect(writeMemoField).toHaveBeenCalledOnce();
+  });
+
+  it("recovers an initially unavailable session without creating another stale store", async () => {
+    currentUser = null;
+    const { store } = acquire(); await store.ready;
+    expect(store.getSnapshot().work_memo).toMatchObject({ loaded: false, status: "failed" });
+    changeUser("user-a"); await tick(0); await store.ready;
+    expect(store.getSnapshot().work_memo).toMatchObject({ loaded: true, value: "existing" });
+    store.edit("work_memo", "recovered", vi.fn()); await tick();
+    expect(store.getSnapshot().work_memo.status).toBe("saved");
+  });
+
+  it("bounds pending callbacks and cancels abandoned refreshes during repeated navigation", async () => {
+    const stalled = deferred();
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => { await stalled.promise; return applyWrite(...args); });
+    const { store, release } = acquire(); await store.ready;
+    store.edit("work_memo", "stalled", vi.fn()); await tick(); release();
+    const readSignals: AbortSignal[] = [];
+    getMemoRow.mockImplementation(async (_user: string, signal: AbortSignal) => {
+      readSignals.push(signal); return new Promise<MemoRow>(() => {});
+    });
+    for (let index = 0; index < 30; index += 1) {
+      const next = acquire(); await tick(0);
+      store.edit("work_memo", `draft ${index}`, vi.fn());
+      next.release(); await tick(0);
+      expect(listeners.size).toBe(1);
+      expect((Reflect.get(store, "listeners") as Set<unknown>).size).toBe(0);
+    }
+    expect(readSignals).toHaveLength(30); expect(readSignals.every(signal => signal.aborted)).toBe(true);
+    const slots = Reflect.get(store, "slots");
+    expect(slots.work_memo.pending.value).toBe("draft 29");
+    expect(slots.work_memo.active.attempt.value).toBe("stalled");
+    expect(writeMemoField).toHaveBeenCalledOnce();
+    changeUser(null); stalled.resolve(); await tick(0);
+    expect(slots.work_memo.pending).toBeUndefined(); expect(slots.work_memo.active).toBeUndefined();
+  });
+
+  it("preserves the mounted editor through transient auth error and recovery", async () => {
+    const { store } = acquire(); await store.ready;
+    emit("INITIAL_SESSION", null);
+    const failure = vi.fn(); store.edit("work_memo", "retained during auth error", failure); await tick();
+    expect(store.getSnapshot().work_memo).toMatchObject({ value: "retained during auth error", status: "failed" });
+    expect(failure).toHaveBeenCalledOnce(); expect(writeMemoField).not.toHaveBeenCalled();
+    changeUser("user-a"); await tick(0); store.retry("work_memo", vi.fn()); await tick();
+    expect(store.getSnapshot().work_memo.status).toBe("saved");
+  });
+
+  it("refreshes clean fields and exposes a conflict for a retained failed draft", async () => {
+    const { store, release } = acquire(); await store.ready;
+    writeMemoField.mockRejectedValueOnce(Error("request failed"));
+    store.edit("work_memo", "retained", vi.fn()); await tick(); release();
+    remote("meeting_memo", "remote meeting"); remote("work_memo", "remote work");
+    const next = acquire(); await next.store.ready;
+    expect(next.store.getSnapshot().meeting_memo.value).toBe("remote meeting");
+    expect(next.store.getSnapshot().work_memo).toMatchObject({ value: "retained", status: "conflict", serverValue: "remote work" });
+    next.release(); changeUser("user-b"); expect(store.getSnapshot().work_memo.value).toBe("");
+  });
+
+  it("does not enable writes if the initial read failed and can retry loading", async () => {
+    getMemoRow.mockRejectedValueOnce(Error("read unavailable"));
+    const { store } = acquire(); await store.ready;
+    expect(store.getSnapshot().work_memo).toMatchObject({ loaded: false, status: "failed" });
+    store.edit("work_memo", "unbased", vi.fn()); await tick(); expect(writeMemoField).not.toHaveBeenCalled();
+    store.retry("work_memo", vi.fn()); await store.ready;
+    expect(store.getSnapshot().work_memo).toMatchObject({ loaded: true, value: "existing" });
   });
 });

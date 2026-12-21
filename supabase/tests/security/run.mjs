@@ -52,6 +52,7 @@ const reconcile = read('../../migrations/20260906007500_restore_remaining_public
 const harden = read('../../migrations/20260906010000_public_api_least_privileges.sql');
 const deleteEmptyTodo = read('../../migrations/20260908000000_delete_empty_todo_function.sql');
 const memoVersionMigration = read('../../migrations/20261221000000_memo_monotonic_updated_at.sql');
+const memoFieldMigration = read('../../migrations/20261221010000_memo_field_versions.sql');
 const schemaQuery = read('./schema-snapshot.sql');
 const expectedSchema = JSON.parse(read('./production-schema.json'));
 
@@ -235,6 +236,48 @@ try {
       RAISE EXCEPTION 'nullable legacy memo version not updated'; END IF; END $$;
     ROLLBACK;`, 'legacy NULL memo timestamp');
   pass('legacy NULL memo timestamp supports conditional update');
+  run(`BEGIN; ${memoFieldMigration} COMMIT;`, 'apply memo field versions');
+  run(`BEGIN; ${memoFieldMigration} COMMIT;`, 'repeat memo field versions');
+  pass('memo field migration applies and reruns');
+  assertSQL("NOT has_function_privilege('anon','public.handle_memos_updated_at()','EXECUTE') AND NOT has_function_privilege('authenticated','public.handle_memos_updated_at()','EXECUTE')", 'field version trigger function inaccessible to API roles');
+  run(`BEGIN;
+    INSERT INTO public.memos(user_id,work_memo,work_memo_mutation) VALUES ('${actorA}','original','${randomUUID()}'), ('${actorB}','other','${randomUUID()}');
+    ${asA}
+    DO $$ DECLARE memo_id uuid; original uuid; next_work uuid; next_mutation uuid := gen_random_uuid(); legacy_version uuid; affected integer;
+    BEGIN
+      SELECT id,work_memo_version INTO memo_id,original FROM public.memos WHERE user_id='${actorA}';
+      UPDATE public.memos SET work_memo='latest',work_memo_mutation=next_mutation WHERE id=memo_id AND work_memo_version=original
+        RETURNING work_memo_version INTO next_work;
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 1 OR next_work IS NULL OR next_work=original OR next_work=next_mutation OR
+        (SELECT work_memo_mutation FROM public.memos WHERE id=memo_id) <> next_mutation THEN RAISE EXCEPTION 'first field write failed'; END IF;
+      UPDATE public.memos SET work_memo='stale',work_memo_mutation=gen_random_uuid() WHERE id=memo_id AND work_memo_version=original;
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 0 THEN RAISE EXCEPTION 'stale field write applied'; END IF;
+      UPDATE public.memos SET meeting_memo='independent',meeting_memo_mutation=gen_random_uuid() WHERE id=memo_id AND meeting_memo_version IS NULL;
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 1 OR (SELECT work_memo_version FROM public.memos WHERE id=memo_id) <> next_work THEN RAISE EXCEPTION 'independent field write failed'; END IF;
+      UPDATE public.memos SET work_memo='original',work_memo_version=original WHERE id=memo_id RETURNING work_memo_version INTO legacy_version;
+      IF legacy_version IS NULL OR legacy_version IN (original,next_work) OR (SELECT work_memo_mutation FROM public.memos WHERE id=memo_id) IS NOT NULL THEN
+        RAISE EXCEPTION 'legacy ABA failed to advance revision and clear mutation'; END IF;
+      UPDATE public.memos SET work_memo_version=original WHERE id=memo_id;
+      IF (SELECT work_memo_version FROM public.memos WHERE id=memo_id) <> legacy_version THEN RAISE EXCEPTION 'client reset server version'; END IF;
+      UPDATE public.memos SET work_memo='forbidden',work_memo_mutation=gen_random_uuid() WHERE user_id='${actorB}';
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 0 THEN RAISE EXCEPTION 'cross-owner field write applied'; END IF;
+      INSERT INTO public.memos(user_id,work_memo,work_memo_mutation) VALUES ('${actorA}','duplicate',gen_random_uuid()) ON CONFLICT (user_id) DO NOTHING;
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 0 THEN RAISE EXCEPTION 'competing first insert overwrote a row'; END IF;
+    END $$;
+    ROLLBACK;`, 'field revisions, stale and duplicate writes, independent fields, legacy ABA and RLS');
+  pass('field revision compare-and-set and legacy ABA safety');
+  run(`BEGIN; ${asA}
+    INSERT INTO public.memos(user_id,work_memo,work_memo_mutation) VALUES ('${actorA}','','${randomUUID()}');
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM public.memos WHERE work_memo_version IS NOT NULL AND meeting_memo_version IS NULL AND personal_memo_version IS NULL) THEN
+        RAISE EXCEPTION 'blank first field write must still claim a revision'; END IF;
+    END $$; ROLLBACK;`, 'blank first insert');
+  pass('blank first write claims its field while leaving other fields untouched');
   assertSQL(`(SELECT count(*) FROM public.members)=1 AND (SELECT count(*) FROM public.seating_desks)=1`, 'authenticated cannot read other owner rows', asA);
   run(`BEGIN; ${asA} INSERT INTO public.seating_desks(user_id,member_id) VALUES ('${actorA}','${memberA}'), ('${actorA}',NULL); UPDATE public.seating_desks SET x=10,member_id=NULL WHERE id='${deskA}'; UPDATE public.seating_desks SET member_id='${memberA}' WHERE id='${deskA}'; ROLLBACK;`, 'valid desk CRUD');
   pass('same-owner and NULL member INSERT/UPDATE allowed');

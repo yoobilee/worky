@@ -16,8 +16,12 @@ const container = `supabase_db_${project}`;
 const apiUrl = 'http://127.0.0.1:55321';
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 let started = false;
-const memoOnly = process.argv.slice(2).join(' ') === '--memo';
-if (process.argv.length > 2 && !memoOnly) throw new Error('Only --memo is supported for a targeted local browser run.');
+const args = process.argv.slice(2);
+const memoOnly = args[0] === '--memo';
+const memoGrep = memoOnly && args.length === 3 && args[1] === '--grep' ? args[2] : undefined;
+if (args.length && (!memoOnly || (args.length !== 1 && !memoGrep))) {
+  throw new Error('Use --memo or --memo --grep <pattern> for a targeted local browser run.');
+}
 const tempRoot = realpathSync(tmpdir());
 let memoOutput;
 
@@ -36,6 +40,32 @@ function command(executable, args, options = {}) {
 function checked(result, label) {
   if (result.status !== 0) throw new Error(`${label} failed (exit ${result.status})`);
   return result.stdout;
+}
+function verifyMemoOutput(result, output, credentials) {
+  const containsCredential = value => credentials.some(secret => secret && value.includes(secret)) ||
+    /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/.test(value) ||
+    /authorization\s*:\s*Bearer\s+[A-Za-z0-9._-]{20,}/i.test(value) ||
+    /sb-[A-Za-z0-9-]+-auth-token(?:\.\d+)?=base64-[A-Za-z0-9_-]{20,}/.test(value);
+  if (containsCredential(result.stdout) || containsCredential(result.stderr)) {
+    throw new Error('Memo test output contained a credential pattern (contents suppressed)');
+  }
+  let files = 0;
+  const inspect = folder => {
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) inspect(path);
+      else if (entry.isFile()) {
+        files++;
+        // The isolated config disables traces, recordings and screenshots.
+        // Reject unexpected binary archives rather than overlooking them.
+        if (/\.(zip|webm|png|jpe?g)$/i.test(entry.name) || containsCredential(readFileSync(path, 'utf8'))) {
+          throw new Error('Memo test artifact contained credential material or an unexpected recording (contents suppressed)');
+        }
+      }
+    }
+  };
+  if (existsSync(output)) inspect(output);
+  console.log(`PASS memo credential output scan: stdout, stderr, ${files} artifact file(s); no traces or recordings.`);
 }
 const supabase = args => command(process.execPath, [cli, ...args, '--workdir', workdir]);
 function sql(source, label) {
@@ -110,17 +140,32 @@ try {
   const testArgs = ['test', '--config=playwright.local-security.config.ts'];
   if (memoOnly) {
     memoOutput = mkdtempSync(join(tempRoot, 'worky-memo-e2e-'));
-    testArgs.push('tests/e2e/memo-crud.spec.ts', 'tests/e2e/todo-crud.spec.ts', '--output', memoOutput);
+    env.WORKY_LOCAL_MEMO_E2E = '1';
+    testArgs.push('tests/e2e/memo-crud.spec.ts', 'tests/e2e/todo-crud.spec.ts', 'tests/e2e/workspace-ui.spec.ts',
+      '--grep', memoGrep ?? 'memo-crud|todo-crud|메모|초기화|재로그인|로그아웃|다른 탭의 저장 실패', '--output', memoOutput);
   }
   console.log(memoOnly ? 'Running memo and todo CRUD against the isolated local API.' : 'Running guest smoke and CRUD scenarios against the local API.');
   const result = await command(process.execPath, ['node_modules/@playwright/test/cli.js',
     ...testArgs], { env });
+  if (memoOnly) verifyMemoOutput(result, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
   // Only forward controlled reporter lines; never raw application/Playwright logs.
   for (const line of result.stdout.split(/\r?\n/)) {
     if (/^(PASSED|FAILED|TIMEDOUT|SKIPPED|INTERRUPTED) [a-z-]+\.spec\.ts:\d+$/.test(line) ||
         /^(Browser suite:|Failure category:|Failure source:|Runner error)/.test(line)) console.log(line);
   }
   checked(result, 'local browser E2E');
+  if (memoOnly) {
+    // Exercise the regular CRUD config and its line reporter using the same
+    // isolated credentials. Never forward unrestricted reporter output.
+    const ordinaryArgs = ['node_modules/@playwright/test/cli.js', 'test', '--config=playwright.crud.config.ts',
+      'tests/e2e/memo-crud.spec.ts', 'tests/e2e/todo-crud.spec.ts', '--workers=1', '--output', join(memoOutput, 'ordinary-crud')];
+    if (memoGrep) ordinaryArgs.push('--grep', memoGrep);
+    const ordinary = await command(process.execPath, ordinaryArgs, { env: { ...env, CI: '1' } });
+    verifyMemoOutput(ordinary, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
+    const summary = ordinary.stdout.replace(/\x1b\[[0-9;]*m/g, '').match(/\b\d+ (?:passed|failed|skipped|flaky)\b/g) ?? [];
+    console.log(`Ordinary CRUD suite: ${summary.join(', ') || 'no summary'} (exit ${ordinary.status}).`);
+    checked(ordinary, 'ordinary CRUD E2E against isolated API');
+  }
   const counts = sql(
     "SELECT (SELECT count(*) FROM public.calendar_events) || ',' || (SELECT count(*) FROM public.clients);",
     'local cleanup verification',

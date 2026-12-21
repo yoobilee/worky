@@ -539,7 +539,7 @@ test("메모 저장 대기 중 탭을 바꿔도 각 메모의 마지막 입력�
   await expect(memo).toHaveValue("기존 개인");
 });
 
-test("메모 저장 응답이 늦어도 다른 탭 저장과 현재 탭 초기화가 순서대로 완료된다", async ({ page }) => {
+test("메모 저장 응답이 늦어도 다른 탭은 독립적으로 저장하고 같은 탭 초기화는 순서를 지킨다", async ({ page }) => {
   await workspace(page);
   const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
   const writes: Record<string, string>[] = [];
@@ -576,15 +576,17 @@ test("메모 저장 응답이 늦어도 다른 탭 저장과 현재 탭 초기�
     await expect(memo).toHaveValue("");
     await meetingTab.click({ force: true });
     await page.clock.runFor(500);
+    await expect(saved).toBeVisible();
+    await expect.poll(() => writes).toEqual([{ work_memo: "저장 중인 업무" }, { meeting_memo: "마지막 회의 입력" }]);
+    await workTab.click({ force: true });
     await expect(saving).toBeVisible();
     await expect(saved).toHaveCount(0);
-    expect(writes).toEqual([{ work_memo: "저장 중인 업무" }]);
 
     releaseFirst();
     await expect.poll(() => writes).toEqual([
       { work_memo: "저장 중인 업무" },
-      { work_memo: "" },
       { meeting_memo: "마지막 회의 입력" },
+      { work_memo: "" },
     ]);
     await expect(saved).toBeVisible();
     await personalTab.click({ force: true });
@@ -630,8 +632,7 @@ test("다른 탭의 저장 실패가 현재 탭의 저장 완료와 다음 저�
     await meetingTab.click({ force: true });
     await memo.fill("회의 저장", { force: true });
     await page.clock.runFor(500);
-    await expect(saving).toBeVisible();
-    await expect(saved).toHaveCount(0);
+    await expect(saved).toBeVisible();
     releaseFailure();
     await expect(page.getByText("메모 저장에 실패했습니다.", { exact: true })).toBeVisible();
     await expect(saved).toBeVisible();
@@ -676,8 +677,7 @@ test("메모 저장 대기 중 페이지를 이동하고 돌아와도 최신 입
     await memo.fill("지연 업무");
     await page.clock.runFor(500);
     await expect.poll(() => writes).toEqual([{ work_memo: "지연 업무" }]);
-    await meeting.click();
-    await memo.fill("이전 회의");
+    await memo.fill("이전 업무");
     await page.clock.runFor(500);
     await expect.poll(() => writes).toHaveLength(1);
     await page.locator('nav a[href="/"]').first().click();
@@ -685,34 +685,36 @@ test("메모 저장 대기 중 페이지를 이동하고 돌아와도 최신 입
     await expect(page.locator("#worky-greeting")).toHaveText(greeting);
     await page.locator('nav a[href="/todo"]').first().click();
     await expect(page).toHaveURL(/\/todo$/);
-    await expect(memo).toHaveValue("지연 업무");
-    await meeting.click();
-    await expect(memo).toHaveValue("이전 회의");
-    await memo.fill("최신 회의");
+    await expect(memo).toHaveValue("이전 업무");
+    await memo.fill("최신 업무");
     await page.clock.runFor(500);
     // A remounted component must still wait for the original request.
     await expect(page.getByText("저장 중...", { exact: true })).toBeVisible();
     expect(writes).toEqual([{ work_memo: "지연 업무" }]);
     release();
     await expect(saved).toBeVisible();
-    await expect.poll(() => memos.meeting_memo).toBe("최신 회의");
-    expect(writes).toEqual([{ work_memo: "지연 업무" }, { meeting_memo: "최신 회의" }]);
+    await expect.poll(() => memos.work_memo).toBe("최신 업무");
+    expect(writes).toEqual([{ work_memo: "지연 업무" }, { work_memo: "최신 업무" }]);
     await page.reload();
+    await expect(memo).toHaveValue("최신 업무");
     await meeting.click();
-    await expect(memo).toHaveValue("최신 회의");
+    await expect(memo).toHaveValue("기존 회의");
   } finally {
     release();
   }
 });
 
-test("다른 탭의 저장에 막힌 메모 초기화는 실제 완료까지 저장 중으로 표시한다", async ({ page }) => {
+test("다른 탭의 저장 지연과 관계없이 초기화는 실제 완료까지 저장 중으로 표시한다", async ({ page }) => {
   await workspace(page);
   const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
   const writes: Record<string, string>[] = [];
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
+  let releaseClear!: () => void;
+  const delayedClear = new Promise<void>(resolve => { releaseClear = resolve; });
   await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "지연 업무") await delayed;
+    if (patch.meeting_memo === "") await delayedClear;
   });
   try {
     await page.goto("/todo");
@@ -726,16 +728,17 @@ test("다른 탭의 저장에 막힌 메모 초기화는 실제 완료까지 저
     await expect(memo).toHaveValue("");
     await expect(page.getByText("저장 중...", { exact: true })).toBeVisible();
     await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toHaveCount(0);
-    expect(writes).toHaveLength(1);
+    await expect.poll(() => writes).toHaveLength(2);
     expect(memos.meeting_memo).toBe("기존 회의");
     await page.getByRole("button", { name: "개인 메모", exact: true }).click();
     await expect(page.getByText("저장 중...", { exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "회의 메모", exact: true }).click();
-    release();
+    releaseClear();
     await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
     expect(memos.meeting_memo).toBe("");
     expect(memos.personal_memo).toBe("기존 개인");
   } finally {
+    releaseClear();
     release();
   }
 });
@@ -876,7 +879,7 @@ test("로그아웃 시 대기 중인 메모 저장을 취소하고 재로그인�
     await expect.poll(() => writes).toEqual([{ work_memo: "로그아웃 전 전송" }]);
     await meeting.click();
     await memo.fill("로그아웃 전 대기");
-    await page.clock.runFor(500);
+    // Logout before this independent field's debounce expires.
     expect(writes).toHaveLength(1);
     await page.getByRole("button", { name: "로그아웃", exact: true }).click();
     await expect(page).toHaveURL(/\/login$/);
@@ -992,7 +995,7 @@ test("서버가 메모를 저장하고 응답을 유실해도 후속 입력이 �
   const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
   await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
   await memo.fill("응답 유실 입력");
-  await expect(page.getByText("저장 실패", { exact: true })).toBeVisible();
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
   expect(memos.work_memo).toBe("응답 유실 입력");
   await memo.fill("응답 유실 후 최신 입력");
   await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
