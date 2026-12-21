@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { workspace, greeting } from "./fixtures/workspace";
+import { mockMemoWrites } from "./fixtures/memoWrites";
 
 test.use({ serviceWorkers: "block", timezoneId: "Asia/Seoul" });
 
@@ -504,15 +505,7 @@ test("메모 저장 대기 중 탭을 바꿔도 각 메모의 마지막 입력�
   await workspace(page);
   const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
   const writes: Record<string, string>[] = [];
-  await page.route("**/rest/v1/memos?**", route => {
-    const request = route.request();
-    if (request.method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = request.postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
-  });
+  await mockMemoWrites(page, memos, writes);
   await page.goto("/todo");
   const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
   const workTab = page.getByRole("button", { name: "업무 메모", exact: true });
@@ -552,15 +545,8 @@ test("메모 저장 응답이 늦어도 다른 탭 저장과 현재 탭 초기�
   const writes: Record<string, string>[] = [];
   let releaseFirst!: () => void;
   const firstResponse = new Promise<void>(resolve => { releaseFirst = resolve; });
-  await page.route("**/rest/v1/memos?**", async route => {
-    const request = route.request();
-    if (request.method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = request.postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
+  await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "저장 중인 업무") await firstResponse;
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
   });
   try {
     await page.goto("/todo");
@@ -621,18 +607,11 @@ test("다른 탭의 저장 실패가 현재 탭의 저장 완료와 다음 저�
   const writes: Record<string, string>[] = [];
   let releaseFailure!: () => void;
   const failureResponse = new Promise<void>(resolve => { releaseFailure = resolve; });
-  await page.route("**/rest/v1/memos?**", async route => {
-    const request = route.request();
-    if (request.method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = request.postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
+  await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "실패 입력") {
       await failureResponse;
-      return route.fulfill({ status: 503, json: { message: "forced memo save failure" } });
+      return { status: 503, json: { message: "forced memo save failure" } };
     }
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
   });
   try {
     await page.goto("/todo");
@@ -684,14 +663,8 @@ test("메모 저장 대기 중 페이지를 이동하고 돌아와도 최신 입
   const writes: Record<string, string>[] = [];
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
-  await page.route("**/rest/v1/memos?**", async route => {
-    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = route.request().postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
+  await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "지연 업무") await delayed;
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
   });
   try {
     await page.goto("/todo");
@@ -738,14 +711,8 @@ test("다른 탭의 저장에 막힌 메모 초기화는 실제 완료까지 저
   const writes: Record<string, string>[] = [];
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
-  await page.route("**/rest/v1/memos?**", async route => {
-    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = route.request().postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
+  await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "지연 업무") await delayed;
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
   });
   try {
     await page.goto("/todo");
@@ -777,14 +744,9 @@ test("메모 초기화 실패 후 이전 내용 복원 및 재시도", async ({ 
   await workspace(page);
   const memos = { work_memo: "복원할 메모", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
   let clearAttempts = 0;
-  await page.route("**/rest/v1/memos?**", route => {
-    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = route.request().postDataJSON();
-    expect(userId).toBeTruthy();
+  await mockMemoWrites(page, memos, [], patch => {
     expect(patch).toEqual({ work_memo: "" });
-    if (++clearAttempts === 1) return route.fulfill({ status: 400, json: { message: "forced clear failure" } });
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
+    if (++clearAttempts === 1) return { status: 400, json: { message: "forced clear failure" } };
   });
   await page.goto("/todo");
   const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
@@ -812,17 +774,11 @@ test("메모 초기화 응답을 기다리는 중에 입력하면 최신 입력�
   const writes: Record<string, string>[] = [];
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
-  await page.route("**/rest/v1/memos?**", async route => {
-    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = route.request().postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
+  await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "") {
       await delayed;
-      return route.fulfill({ status: 400, json: { message: "superseded clear failed" } });
+      return { status: 400, json: { message: "superseded clear failed" } };
     }
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
   });
   try {
     await page.goto("/todo");
@@ -855,17 +811,11 @@ test("같은 메모의 이전 저장 실패 알림이 최신 저장 성공과 �
   const writes: Record<string, string>[] = [];
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
-  await page.route("**/rest/v1/memos?**", async route => {
-    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = route.request().postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
+  await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "이전 입력") await delayed;
     if (patch.work_memo === "이전 입력" || patch.work_memo === "실패 입력") {
-      return route.fulfill({ status: 400, json: { message: "forced save failure" } });
+      return { status: 400, json: { message: "forced save failure" } };
     }
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
   });
   try {
     await page.goto("/todo");
@@ -912,14 +862,8 @@ test("로그아웃 시 대기 중인 메모 저장을 취소하고 재로그인�
     logouts += 1;
     return route.fulfill({ status: 204 });
   });
-  await page.route("**/rest/v1/memos?**", async route => {
-    if (route.request().method() === "GET") return route.fulfill({ json: [memos] });
-    const { user_id: userId, ...patch } = route.request().postDataJSON();
-    expect(userId).toBeTruthy();
-    writes.push(patch);
+  await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "로그아웃 전 전송") await delayed;
-    Object.assign(memos, patch);
-    return route.fulfill({ status: 201, json: [] });
   });
   try {
     await page.goto("/todo");
@@ -951,4 +895,107 @@ test("로그아웃 시 대기 중인 메모 저장을 취소하고 재로그인�
   } finally {
     release();
   }
+});
+
+test("재로그인으로 문서가 교체된 뒤 이전 메모 요청이 늦게 처리되어도 최신 값을 보존한다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/auth/v1/logout**", route => route.fulfill({ status: 204 }));
+  const completed = await mockMemoWrites(page, memos, writes, async patch => {
+    if (patch.work_memo === "이전 문서 입력") {
+      await delayed;
+      return { dropResponse: true };
+    }
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+    await page.evaluate(() => { document.documentElement.dataset.memoDocument = "old"; });
+    await memo.fill("이전 문서 입력");
+    await expect.poll(() => writes).toEqual([{ work_memo: "이전 문서 입력" }]);
+    await page.getByRole("button", { name: "로그아웃", exact: true }).click();
+    await expect(page).toHaveURL(/\/login$/);
+    await page.getByRole("button", { name: "게스트로 체험하기" }).click();
+    await expect(page.locator("#worky-greeting")).toHaveText(greeting, { timeout: 20_000 });
+    expect(await page.evaluate(() => document.documentElement.dataset.memoDocument)).toBeUndefined();
+    await page.locator('nav a[href="/todo"]').first().click();
+    await expect(memo).toHaveValue("기존 업무");
+    await memo.fill("새 문서 입력");
+    await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+    expect(memos.work_memo).toBe("새 문서 입력");
+    release();
+    await expect.poll(() => completed).toEqual([
+      { patch: { work_memo: "새 문서 입력" }, applied: true },
+      { patch: { work_memo: "이전 문서 입력" }, applied: false },
+    ]);
+    expect(memos.work_memo).toBe("새 문서 입력");
+    await page.reload();
+    await expect(memo).toHaveValue("새 문서 입력");
+  } finally {
+    release();
+  }
+});
+
+test("미저장 메모 초기화 실패 시 페이지 재진입 후 복원값을 재시도할 수 있다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await mockMemoWrites(page, memos, writes, async patch => {
+    if (patch.work_memo === "") {
+      await delayed;
+      return { status: 400, json: { message: "forced clear failure after navigation" } };
+    }
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+    const time = new Date("2026-09-27T09:00:00+09:00");
+    await page.clock.install({ time });
+    await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    await memo.fill("아직 저장되지 않은 입력", { force: true });
+    await page.getByRole("button", { name: "메모 전체 삭제" }).click({ force: true });
+    await page.getByRole("button", { name: "삭제", exact: true }).click({ force: true });
+    await expect.poll(() => writes).toEqual([{ work_memo: "" }]);
+    await page.clock.resume();
+    await page.locator('nav a[href="/"]').first().click();
+    await expect(page.locator("#worky-greeting")).toHaveText(greeting);
+    release();
+    await expect(page.getByText("메모 초기화에 실패했습니다.", { exact: true })).toBeVisible();
+    expect(memos.work_memo).toBe("기존 업무");
+    await page.locator('nav a[href="/todo"]').first().click();
+    await expect(memo).toHaveValue("아직 저장되지 않은 입력");
+    await expect(page.getByText("저장 실패", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "다시 저장", exact: true }).click();
+    await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+    expect(writes).toEqual([{ work_memo: "" }, { work_memo: "아직 저장되지 않은 입력" }]);
+    expect(memos.work_memo).toBe("아직 저장되지 않은 입력");
+    await page.reload();
+    await expect(memo).toHaveValue("아직 저장되지 않은 입력");
+  } finally {
+    release();
+  }
+});
+
+test("서버가 메모를 저장하고 응답을 유실해도 후속 입력이 정상적으로 저장된다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  await mockMemoWrites(page, memos, writes, patch => patch.work_memo === "응답 유실 입력" ? { dropResponse: true } : undefined);
+  await page.goto("/todo");
+  const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  await expect(memo).toHaveValue("기존 업무", { timeout: 20_000 });
+  await memo.fill("응답 유실 입력");
+  await expect(page.getByText("저장 실패", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("응답 유실 입력");
+  await memo.fill("응답 유실 후 최신 입력");
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("응답 유실 후 최신 입력");
+  expect(writes).toEqual([{ work_memo: "응답 유실 입력" }, { work_memo: "응답 유실 후 최신 입력" }]);
 });

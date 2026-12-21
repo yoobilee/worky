@@ -1,4 +1,4 @@
-import { getMemos, upsertMemos, type MemoData } from "./db/memos";
+import { getMemos, getMemoVersion, upsertMemos, type MemoData } from "./db/memos";
 import { createClient } from "@/lib/supabase/client";
 
 export type MemoField = keyof MemoData;
@@ -15,32 +15,23 @@ export const EMPTY_MEMOS: MemoSnapshot = {
 type Timer = ReturnType<typeof setTimeout>;
 type Attempt = { value: string; restore?: string; onFailure: () => void; timer?: Timer };
 
-// Keep only active queues. An already-sent request can finish after sign-out,
-// so a new session for the same user must also wait for that request.
-const writeQueues = new Map<string, Promise<void>>();
+// Keep one active write per user, including an already-sent request that
+// finishes after sign-out. New documents additionally use database versions.
+const activeWrites = new Map<string, Promise<void>>();
 const stores = new Map<string, MemoAutosave>();
-
-function enqueueWrite(userId: string, write: () => Promise<void>) {
-  const request = (writeQueues.get(userId) ?? Promise.resolve()).then(write);
-  const tail = request.catch(() => {});
-  writeQueues.set(userId, tail);
-  void tail.then(() => {
-    if (writeQueues.get(userId) === tail) writeQueues.delete(userId);
-  });
-  return request;
-}
 
 export function getMemoAutosave(userId: string): MemoAutosave {
   return stores.get(userId) ?? new MemoAutosave(userId);
 }
 
-// A store survives a page transition only while a subscriber or pending edit
-// needs it. It keeps the pending values visible when /todo is reopened.
+// A store survives a page transition while a subscriber, pending edit or
+// failed draft needs it. Authentication changes discard account-specific data.
 class MemoAutosave {
   readonly ready: Promise<void>;
   private snapshot = EMPTY_MEMOS;
   private readonly listeners = new Set<(snapshot: MemoSnapshot) => void>();
   private readonly attempts: Partial<Record<MemoField, Attempt>> = {};
+  private readonly readyWrites = new Map<MemoField, Attempt>();
   private readonly savedTimers: Partial<Record<MemoField, Timer>> = {};
   private readonly client = createClient();
   private unsubscribeAuth = () => {};
@@ -58,7 +49,7 @@ class MemoAutosave {
   }
 
   private async load() {
-    await writeQueues.get(this.userId);
+    await activeWrites.get(this.userId)?.catch(() => {});
     if (this.disposed) return;
     const data = await getMemos(this.userId);
     if (this.disposed) return;
@@ -96,14 +87,15 @@ class MemoAutosave {
   private schedule(field: MemoField, attempt: Attempt, delay: number) {
     if (this.disposed) return;
     clearTimeout(this.attempts[field]?.timer);
+    this.readyWrites.delete(field);
     clearTimeout(this.savedTimers[field]);
     delete this.savedTimers[field];
     this.attempts[field] = attempt;
     this.setField(field, { value: attempt.value, status: "saving" });
     if (delay) {
-      attempt.timer = setTimeout(() => { void this.persist(field, attempt); }, delay);
+      attempt.timer = setTimeout(() => this.markReady(field, attempt), delay);
     } else {
-      void this.persist(field, attempt);
+      this.markReady(field, attempt);
     }
   }
 
@@ -111,17 +103,55 @@ class MemoAutosave {
     return !this.disposed && this.attempts[field] === attempt;
   }
 
+  private markReady(field: MemoField, attempt: Attempt) {
+    if (!this.isCurrent(field, attempt)) return;
+    this.readyWrites.set(field, attempt);
+    this.pump();
+  }
+
+  // Ready fields are ordered by debounce completion. Replacing a pending field
+  // removes it immediately; no Promise or callback is chained for obsolete work.
+  private pump() {
+    if (this.disposed || activeWrites.has(this.userId)) return;
+    const next = this.readyWrites.entries().next();
+    if (next.done) return;
+    const [field, attempt] = next.value;
+    this.readyWrites.delete(field);
+    const request = this.persist(field, attempt);
+    activeWrites.set(this.userId, request);
+    const finish = () => {
+      if (activeWrites.get(this.userId) === request) activeWrites.delete(this.userId);
+      stores.get(this.userId)?.pump();
+    };
+    void request.then(finish, finish);
+  }
+
+  private async hasCurrentSession(field: MemoField, attempt: Attempt) {
+    if (!this.isCurrent(field, attempt)) return false;
+    const { data, error } = await this.client.auth.getSession();
+    if (!this.isCurrent(field, attempt)) return false;
+    if (error) throw error;
+    if (data.session?.user.id !== this.userId) {
+      this.dispose();
+      return false;
+    }
+    return true;
+  }
+
   private async persist(field: MemoField, attempt: Attempt) {
     try {
-      await enqueueWrite(this.userId, async () => {
-        if (!this.isCurrent(field, attempt)) return;
-        const { data, error } = await this.client.auth.getSession();
-        // Authentication or the latest input can change while the queue waits.
-        if (!this.isCurrent(field, attempt)) return;
-        if (error || data.session?.user.id !== this.userId) throw new Error("Memo user changed");
-        await upsertMemos(this.userId, { [field]: attempt.value });
-      });
+      let written = false;
+      // A conflict can mean a previously dispatched request committed since our
+      // read. Only the current authenticated attempt may read and retry it.
+      for (let retry = 0; retry < 3; retry += 1) {
+        if (!await this.hasCurrentSession(field, attempt)) return;
+        const version = await getMemoVersion(this.userId);
+        if (!await this.hasCurrentSession(field, attempt)) return;
+        written = await upsertMemos(this.userId, { [field]: attempt.value }, version);
+        if (written) break;
+      }
       if (!this.isCurrent(field, attempt)) return;
+      if (!written) throw new Error("Memo version changed repeatedly");
       this.setField(field, { value: attempt.value, status: "saved" });
       this.savedTimers[field] = setTimeout(() => {
         delete this.savedTimers[field];
@@ -149,12 +179,14 @@ class MemoAutosave {
   }
 
   private releaseIfIdle() {
-    if (!this.listeners.size && !Object.keys(this.attempts).length) this.dispose();
+    const hasFailedDraft = Object.values(this.snapshot).some(state => state.status === "failed");
+    if (!this.listeners.size && !Object.keys(this.attempts).length && !hasFailedDraft) this.dispose();
   }
 
   private dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.readyWrites.clear();
     for (const field of Object.keys(EMPTY_MEMOS) as MemoField[]) {
       clearTimeout(this.attempts[field]?.timer);
       clearTimeout(this.savedTimers[field]);

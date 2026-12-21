@@ -4,6 +4,7 @@ import { createClient, type SupabaseClient, type User } from "@supabase/supabase
 import WebSocket from "ws";
 
 import type { Database } from "../../src/types/supabase";
+import { workspace, greeting } from "./fixtures/workspace";
 
 const APP_URL = "http://127.0.0.1:3000";
 const GUEST_EMAIL = "guest@worky-demo.com";
@@ -136,7 +137,7 @@ type MemoFixture = AuthenticatedTestUser & {
 
 async function readMemo(fixture: MemoFixture) {
   const { data, error } = await fixture.supabase.from("memos")
-    .select("user_id, work_memo, meeting_memo, personal_memo")
+    .select("id, updated_at, user_id, work_memo, meeting_memo, personal_memo")
     .eq("user_id", fixture.user.id)
     .maybeSingle();
   if (error) throw error;
@@ -208,9 +209,17 @@ const test = base.extend<{ memo: MemoFixture }>({
 
         if (mutating) {
           const payload = request.postDataJSON() as Partial<MemoRow>;
-          expect(request.method()).toBe("POST");
-          expect(Object.keys(payload).sort()).toEqual(["user_id", "work_memo"]);
-          expect(payload.user_id).toBe(authenticated.user.id);
+          if (request.method() === "PATCH") {
+            expect(Object.keys(payload)).toEqual(["work_memo"]);
+            expect(url.searchParams.get("user_id")).toBe(`eq.${authenticated.user.id}`);
+            expect(url.searchParams.get("id")).toMatch(/^eq\.[0-9a-f-]{36}$/);
+            expect(url.searchParams.get("updated_at")).toMatch(/^(eq\..+|is\.null)$/);
+          } else {
+            expect(request.method()).toBe("POST");
+            expect(Object.keys(payload).sort()).toEqual(["user_id", "work_memo"]);
+            expect(payload.user_id).toBe(authenticated.user.id);
+            expect(request.headers().prefer).toContain("resolution=ignore-duplicates");
+          }
           expect([
             fixture.createdText,
             fixture.failedText,
@@ -268,20 +277,23 @@ const test = base.extend<{ memo: MemoFixture }>({
   }, { timeout: 120_000 }],
 });
 
-function isMemoResponse(response: Response, fixture: MemoFixture, method: string, value?: string) {
+function isMemoResponse(response: Response, fixture: MemoFixture, method: "GET" | "WRITE", value?: string) {
   const request = response.request();
   const url = new URL(response.url());
   if (url.origin !== new URL(fixture.supabaseUrl).origin ||
-    url.pathname !== "/rest/v1/memos" ||
-    request.method() !== method) {
+    url.pathname !== "/rest/v1/memos") {
     return false;
   }
   if (method === "GET") {
-    return url.searchParams.get("user_id") === `eq.${fixture.user.id}`;
+    return request.method() === "GET" && url.searchParams.get("user_id") === `eq.${fixture.user.id}`;
   }
 
+  if (request.method() !== "POST" && request.method() !== "PATCH") return false;
   const payload = request.postDataJSON() as Partial<MemoRow>;
-  return payload.user_id === fixture.user.id && payload.work_memo === value;
+  const ownerMatches = request.method() === "PATCH"
+    ? url.searchParams.get("user_id") === `eq.${fixture.user.id}`
+    : payload.user_id === fixture.user.id;
+  return ownerMatches && payload.work_memo === value;
 }
 
 async function expectSuccessfulResponse(pending: Promise<Response>, stage: string) {
@@ -317,7 +329,7 @@ test("테스트 계정이 업무 메모를 저장·수정·초기화하고 새�
   const textarea = await openWorkMemo(page, memo);
 
   const createResponse = page.waitForResponse(
-    (response) => isMemoResponse(response, memo, "POST", memo.createdText),
+    (response) => isMemoResponse(response, memo, "WRITE", memo.createdText),
   );
   await textarea.fill(memo.createdText);
   await expect(page.getByText(/^(저장 중\.\.\.|Saving\.\.\.)$/)).toBeVisible();
@@ -327,7 +339,7 @@ test("테스트 계정이 업무 메모를 저장·수정·초기화하고 새�
   await expectStoredWorkMemo(memo, memo.createdText);
 
   const updateResponse = page.waitForResponse(
-    (response) => isMemoResponse(response, memo, "POST", memo.updatedText),
+    (response) => isMemoResponse(response, memo, "WRITE", memo.updatedText),
   );
   await textarea.fill(memo.updatedText);
   await expectSuccessfulResponse(updateResponse, "Updated work memo save");
@@ -347,7 +359,7 @@ test("테스트 계정이 업무 메모를 저장·수정·초기화하고 새�
     .filter({ hasText: /^(?=.*(?:메모를 모두 삭제하시겠습니까\?|Delete all memos\?))/ });
   await expect(confirmModal).toBeVisible();
   const clearResponse = page.waitForResponse(
-    (response) => isMemoResponse(response, memo, "POST", ""),
+    (response) => isMemoResponse(response, memo, "WRITE", ""),
   );
   await confirmModal.getByRole("button", { name: "삭제", exact: true }).click();
   await expectSuccessfulResponse(clearResponse, "Work memo clear");
@@ -370,7 +382,7 @@ test("업무 메모 저장 실패 시 완료 표시 없이 오류를 보여주�
   const textarea = await openWorkMemo(page, memo);
   await page.route("**/rest/v1/memos?**", async (route) => {
     const request = route.request();
-    const payload = request.method() === "POST"
+    const payload = request.method() === "POST" || request.method() === "PATCH"
       ? request.postDataJSON() as Partial<MemoRow>
       : null;
     if (payload?.work_memo === memo.failedText) {
@@ -385,7 +397,7 @@ test("업무 메모 저장 실패 시 완료 표시 없이 오류를 보여주�
   });
 
   const failedResponsePromise = page.waitForResponse(
-    (response) => isMemoResponse(response, memo, "POST", memo.failedText),
+    (response) => isMemoResponse(response, memo, "WRITE", memo.failedText),
   );
   await textarea.fill(memo.failedText);
   await expect(page.getByText(/^(저장 중\.\.\.|Saving\.\.\.)$/)).toBeVisible();
@@ -403,11 +415,128 @@ test("업무 메모 저장 실패 시 완료 표시 없이 오류를 보여주�
   expect(storedAfterFailure?.personal_memo ?? "").toBe(memo.originalPersonalMemo ?? "");
 
   const retryResponse = page.waitForResponse(
-    (response) => isMemoResponse(response, memo, "POST", memo.updatedText),
+    (response) => isMemoResponse(response, memo, "WRITE", memo.updatedText),
   );
   await textarea.fill(memo.updatedText);
   await expectSuccessfulResponse(retryResponse, "Retried work memo save");
   await expect(page.getByText(/^(방금 저장됨 ✓|Saved ✓)$/)).toBeVisible();
   await expect(textarea).toHaveValue(memo.updatedText);
   await expectStoredWorkMemo(memo, memo.updatedText);
+});
+
+for (const oldFinishesFirst of [false, true]) {
+  test(`실제 DB에서 문서 교체 전 지연된 조건부 메모 저장을 검증한다 (${oldFinishesFirst ? "이전 요청 먼저" : "최신 요청 먼저"})`, async ({ page, memo }) => {
+    const textarea = await openWorkMemo(page, memo);
+    await textarea.fill(memo.createdText);
+    const saved = page.getByText(/^(방금 저장됨 ✓|Saved ✓)$/);
+    await expect(saved).toBeVisible();
+    const initial = await readMemo(memo);
+    expect(initial?.work_memo).toBe(memo.createdText);
+
+    // Capture the real conditional request before handing it to the server.
+    // Its browser response is lost when the document is replaced. Replay the
+    // identical request independently so the real database decides the result.
+    let oldRequest: { url: string; patch: Partial<MemoRow> } | undefined;
+    await page.route("**/rest/v1/memos?**", async route => {
+      const request = route.request();
+      if (request.method() === "PATCH" && request.postDataJSON().work_memo === memo.failedText) {
+        const url = new URL(request.url());
+        expect(url.origin).toBe(new URL(memo.supabaseUrl).origin);
+        expect(url.searchParams.get("user_id")).toBe(`eq.${memo.user.id}`);
+        expect(url.searchParams.get("id")).toBe(`eq.${initial?.id}`);
+        expect(url.searchParams.get("updated_at")).toBe(initial?.updated_at === null ? "is.null" : `eq.${initial?.updated_at}`);
+        oldRequest = { url: request.url(), patch: request.postDataJSON() };
+        await route.abort("failed");
+        return;
+      }
+      await route.fallback();
+    });
+    await textarea.fill(memo.failedText);
+    await expect.poll(() => oldRequest !== undefined).toBe(true);
+    const delayed = oldRequest!;
+    const replayOldWrite = async () => {
+      const response = await page.request.patch(delayed.url, {
+        headers: {
+          apikey: memo.anonKey,
+          authorization: `Bearer ${memo.accessToken}`,
+          prefer: "return=representation",
+        },
+        data: delayed.patch,
+      });
+      expect(response.ok()).toBeTruthy();
+      return response.json();
+    };
+
+    await page.reload();
+    await expect(textarea).toHaveValue(memo.createdText);
+    let latestRequests = 0;
+    await page.route("**/rest/v1/memos?**", async route => {
+      const request = route.request();
+      if (request.method() === "PATCH" && request.postDataJSON().work_memo === memo.updatedText) {
+        latestRequests += 1;
+        if (oldFinishesFirst && latestRequests === 1) {
+          expect(await replayOldWrite()).toEqual([{ id: initial?.id }]);
+        }
+      }
+      await route.fallback();
+    });
+    await textarea.fill(memo.updatedText);
+    await expect(saved).toBeVisible();
+    if (!oldFinishesFirst) expect(await replayOldWrite()).toEqual([]);
+    expect(latestRequests).toBe(oldFinishesFirst ? 2 : 1);
+    await expectStoredWorkMemo(memo, memo.updatedText);
+    await page.reload();
+    await expect(textarea).toHaveValue(memo.updatedText);
+  });
+}
+
+base("격리된 Supabase에서 실제 로그아웃·재로그인 후 지연된 이전 메모 요청을 거부한다", async ({ page }) => {
+  base.skip(process.env.WORKY_LOCAL_SECURITY_E2E !== "1" || process.env.NEXT_PUBLIC_SUPABASE_URL !== "http://127.0.0.1:55321",
+    "Only the disposable local Auth/API fixture may revoke guest sessions or write guest memos.");
+  await workspace(page);
+  const older = `local older ${crypto.randomUUID()}`;
+  const latest = `local latest ${crypto.randomUUID()}`;
+  let delayed: { url: string; headers: Record<string, string>; patch: Partial<MemoRow> } | undefined;
+  // Bypass the workspace's mock REST routes only for real local memo writes.
+  await page.route("**/rest/v1/memos?**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    expect(url.origin).toBe("http://127.0.0.1:55321");
+    if (request.method() === "PATCH" && request.postDataJSON().work_memo === older) {
+      expect(url.searchParams.get("user_id")).toMatch(/^eq\.[0-9a-f-]{36}$/);
+      expect(url.searchParams.get("updated_at")).toMatch(/^eq\..+/);
+      const headers = request.headers();
+      delayed = {
+        url: request.url(), patch: request.postDataJSON(),
+        headers: { apikey: headers.apikey, authorization: headers.authorization, prefer: "return=representation" },
+      };
+      return route.abort("failed");
+    }
+    return route.continue();
+  });
+  await page.goto("/todo");
+  const textarea = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  await expect(textarea).toBeVisible({ timeout: 20_000 });
+  await textarea.fill(`local initial ${crypto.randomUUID()}`);
+  const saved = page.getByText("방금 저장됨 ✓", { exact: true });
+  await expect(saved).toBeVisible();
+  await page.evaluate(() => { document.documentElement.dataset.memoDocument = "old"; });
+  await textarea.fill(older);
+  await expect.poll(() => delayed !== undefined).toBe(true);
+  const logout = page.waitForResponse(response => new URL(response.url()).pathname === "/auth/v1/logout");
+  await page.getByRole("button", { name: "로그아웃", exact: true }).click();
+  expect((await logout).ok()).toBeTruthy();
+  await expect(page).toHaveURL(/\/login$/);
+  await page.getByRole("button", { name: "게스트로 체험하기" }).click();
+  await expect(page.locator("#worky-greeting")).toHaveText(greeting, { timeout: 20_000 });
+  expect(await page.evaluate(() => document.documentElement.dataset.memoDocument)).toBeUndefined();
+  await page.locator('nav a[href="/todo"]').first().click();
+  await textarea.fill(latest);
+  await expect(saved).toBeVisible();
+  const request = delayed!;
+  const response = await page.request.patch(request.url, { headers: request.headers, data: request.patch });
+  expect(response.ok()).toBeTruthy();
+  expect(await response.json()).toEqual([]);
+  await page.reload();
+  await expect(textarea).toHaveValue(latest);
 });

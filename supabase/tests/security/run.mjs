@@ -51,6 +51,7 @@ const restore = read('../../migrations/20260906000000_restore_missing_public_tab
 const reconcile = read('../../migrations/20260906007500_restore_remaining_public_schema.sql');
 const harden = read('../../migrations/20260906010000_public_api_least_privileges.sql');
 const deleteEmptyTodo = read('../../migrations/20260908000000_delete_empty_todo_function.sql');
+const memoVersionMigration = read('../../migrations/20261221000000_memo_monotonic_updated_at.sql');
 const schemaQuery = read('./schema-snapshot.sql');
 const expectedSchema = JSON.parse(read('./production-schema.json'));
 
@@ -199,6 +200,41 @@ try {
   }
   assertSQL(expressions.join(' AND '), '240 effective anon/authenticated table privileges match');
   assertSQL("NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' AND NOT c.relrowsecurity)", 'all fixture public tables have RLS');
+  run(`BEGIN; ${memoVersionMigration} COMMIT;`, 'apply memo version trigger');
+  run(`BEGIN; ${memoVersionMigration} COMMIT;`, 'repeat memo version trigger');
+  pass('memo version migration applies and reruns');
+  assertSQL("NOT has_function_privilege('anon','public.handle_memos_updated_at()','EXECUTE') AND NOT has_function_privilege('authenticated','public.handle_memos_updated_at()','EXECUTE')", 'memo trigger function inaccessible to API roles');
+  run(`BEGIN;
+    INSERT INTO public.memos(user_id,work_memo,meeting_memo) VALUES ('${actorA}','original','kept'), ('${actorB}','other','kept');
+    ${asA}
+    DO $$ DECLARE memo_id uuid; old_version timestamptz; new_version timestamptz; affected integer;
+    BEGIN
+      SELECT id,updated_at INTO memo_id,old_version FROM public.memos WHERE user_id='${actorA}';
+      UPDATE public.memos SET work_memo='latest' WHERE user_id='${actorA}' AND id=memo_id AND updated_at=old_version
+        RETURNING updated_at INTO new_version;
+      IF new_version IS NULL OR new_version <= old_version THEN RAISE EXCEPTION 'memo version did not advance'; END IF;
+      UPDATE public.memos SET work_memo='stale' WHERE user_id='${actorA}' AND id=memo_id AND updated_at=old_version;
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 0 OR (SELECT work_memo FROM public.memos WHERE id=memo_id) <> 'latest' THEN RAISE EXCEPTION 'stale memo write applied'; END IF;
+      INSERT INTO public.memos(user_id,work_memo) VALUES ('${actorA}','stale first insert') ON CONFLICT (user_id) DO NOTHING;
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 0 OR (SELECT work_memo FROM public.memos WHERE id=memo_id) <> 'latest' THEN RAISE EXCEPTION 'stale memo insert applied'; END IF;
+      UPDATE public.memos SET work_memo='forbidden' WHERE user_id='${actorB}';
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 0 THEN RAISE EXCEPTION 'cross-owner memo write applied'; END IF;
+      INSERT INTO public.memos(user_id,work_memo) VALUES ('${actorA}','legacy writer')
+        ON CONFLICT (user_id) DO UPDATE SET work_memo=EXCLUDED.work_memo RETURNING updated_at INTO old_version;
+      IF old_version <= new_version OR (SELECT meeting_memo FROM public.memos WHERE id=memo_id) <> 'kept' THEN RAISE EXCEPTION 'legacy writer failed'; END IF;
+    END $$;
+    ROLLBACK;`, 'memo version ordering, stale write rejection and owner isolation');
+  pass('memo version advances even within one transaction and legacy upsert still works');
+  run(`BEGIN; ${asA}
+    INSERT INTO public.memos(user_id,updated_at) VALUES ('${actorA}',NULL);
+    UPDATE public.memos SET work_memo='first write' WHERE user_id='${actorA}' AND updated_at IS NULL;
+    DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM public.memos WHERE work_memo='first write' AND updated_at IS NOT NULL) THEN
+      RAISE EXCEPTION 'nullable legacy memo version not updated'; END IF; END $$;
+    ROLLBACK;`, 'legacy NULL memo timestamp');
+  pass('legacy NULL memo timestamp supports conditional update');
   assertSQL(`(SELECT count(*) FROM public.members)=1 AND (SELECT count(*) FROM public.seating_desks)=1`, 'authenticated cannot read other owner rows', asA);
   run(`BEGIN; ${asA} INSERT INTO public.seating_desks(user_id,member_id) VALUES ('${actorA}','${memberA}'), ('${actorA}',NULL); UPDATE public.seating_desks SET x=10,member_id=NULL WHERE id='${deskA}'; UPDATE public.seating_desks SET member_id='${memberA}' WHERE id='${deskA}'; ROLLBACK;`, 'valid desk CRUD');
   pass('same-owner and NULL member INSERT/UPDATE allowed');

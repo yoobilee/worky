@@ -669,7 +669,13 @@ function TodoMemoContent({ userId }: { userId: string | null | undefined }) {
                 <span className="text-xs text-emerald-500 font-medium">{t("todo_memo_saved")}</span>
               )}
               {saveStatus === "failed" && (
-                <span className="text-xs text-red-500 font-medium">{t("todo_memo_failed")}</span>
+                <>
+                  <span className="text-xs text-red-500 font-medium">{t("todo_memo_failed")}</span>
+                  <button type="button" onClick={() => handleMemoChange(memoValue)} disabled={!userId}
+                    className="text-xs text-(--wk-accent) underline underline-offset-2">
+                    {t("todo_memo_retry")}
+                  </button>
+                </>
               )}
               <button
                 onClick={clearMemo}

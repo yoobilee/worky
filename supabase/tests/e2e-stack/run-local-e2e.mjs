@@ -1,8 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
 import { chromium } from '@playwright/test';
 
@@ -14,6 +16,10 @@ const container = `supabase_db_${project}`;
 const apiUrl = 'http://127.0.0.1:55321';
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 let started = false;
+const memoOnly = process.argv.slice(2).join(' ') === '--memo';
+if (process.argv.length > 2 && !memoOnly) throw new Error('Only --memo is supported for a targeted local browser run.');
+const tempRoot = realpathSync(tmpdir());
+let memoOutput;
 
 function command(executable, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -101,9 +107,14 @@ try {
     SUPABASE_SERVICE_ROLE_KEY: '', E2E_TEST_EMAIL: email, E2E_TEST_PASSWORD: password,
     WORKY_LOCAL_SECURITY_E2E: '1', NEXT_TELEMETRY_DISABLED: '1',
   });
-  console.log('Running guest smoke, Calendar scenarios, and the Clients CRUD scenario against local API.');
+  const testArgs = ['test', '--config=playwright.local-security.config.ts'];
+  if (memoOnly) {
+    memoOutput = mkdtempSync(join(tempRoot, 'worky-memo-e2e-'));
+    testArgs.push('tests/e2e/memo-crud.spec.ts', 'tests/e2e/todo-crud.spec.ts', '--output', memoOutput);
+  }
+  console.log(memoOnly ? 'Running memo and todo CRUD against the isolated local API.' : 'Running guest smoke and CRUD scenarios against the local API.');
   const result = await command(process.execPath, ['node_modules/@playwright/test/cli.js',
-    'test','--config=playwright.local-security.config.ts'], { env });
+    ...testArgs], { env });
   // Only forward controlled reporter lines; never raw application/Playwright logs.
   for (const line of result.stdout.split(/\r?\n/)) {
     if (/^(PASSED|FAILED|TIMEDOUT|SKIPPED|INTERRUPTED) [a-z-]+\.spec\.ts:\d+$/.test(line) ||
@@ -117,8 +128,16 @@ try {
   if (counts !== '0,0') throw new Error('CRUD tests left synthetic rows behind');
   console.log('PASS local CRUD cleanup: 0 calendar and client rows remain.');
 } finally {
-  if (started) {
-    checked(await supabase(['stop','--project-id',project,'--no-backup']), 'local fixture cleanup');
-    console.log('Removed the isolated local Supabase stack and its disposable volumes.');
+  try {
+    if (started) {
+      checked(await supabase(['stop','--project-id',project,'--no-backup']), 'local fixture cleanup');
+      console.log('Removed the isolated local Supabase stack and its disposable volumes.');
+    }
+  } finally {
+    if (memoOutput && existsSync(memoOutput)) {
+      const resolved = realpathSync(memoOutput);
+      if (dirname(resolved) !== tempRoot || !basename(resolved).startsWith('worky-memo-e2e-')) throw new Error('Unexpected memo test output path');
+      rmSync(resolved, { recursive: true });
+    }
   }
 }
