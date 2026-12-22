@@ -17,10 +17,11 @@ const apiUrl = 'http://127.0.0.1:55321';
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 let started = false;
 const args = process.argv.slice(2);
-const memoOnly = args[0] === '--memo';
-const memoGrep = memoOnly && args.length === 3 && args[1] === '--grep' ? args[2] : undefined;
+const memoCI = args[0] === '--memo-ci';
+const memoOnly = args[0] === '--memo' || memoCI;
+const memoGrep = args[0] === '--memo' && args.length === 3 && args[1] === '--grep' ? args[2] : undefined;
 if (args.length && (!memoOnly || (args.length !== 1 && !memoGrep))) {
-  throw new Error('Use --memo or --memo --grep <pattern> for a targeted local browser run.');
+  throw new Error('Use --memo-ci, --memo or --memo --grep <pattern> for a targeted local browser run.');
 }
 const tempRoot = realpathSync(tmpdir());
 let memoOutput;
@@ -140,26 +141,30 @@ try {
   const testArgs = ['test', '--config=playwright.local-security.config.ts'];
   if (memoOnly) {
     memoOutput = mkdtempSync(join(tempRoot, 'worky-memo-e2e-'));
-    env.WORKY_LOCAL_MEMO_E2E = '1';
-    testArgs.push('tests/e2e/memo-crud.spec.ts', 'tests/e2e/todo-crud.spec.ts', 'tests/e2e/workspace-ui.spec.ts',
-      '--grep', memoGrep ?? 'memo-crud|todo-crud|메모|초기화|재로그인|로그아웃|다른 탭의 저장 실패', '--output', memoOutput);
+    testArgs.push('tests/e2e/memo-crud.spec.ts', '--output', memoOutput);
+    if (!memoCI) {
+      env.WORKY_LOCAL_MEMO_E2E = '1';
+      testArgs.push('tests/e2e/workspace-ui.spec.ts', '--grep', memoGrep ?? 'memo-crud|메모|초기화|재로그인|로그아웃|다른 탭의 저장 실패');
+    }
   }
-  console.log(memoOnly ? 'Running memo and todo CRUD against the isolated local API.' : 'Running guest smoke and CRUD scenarios against the local API.');
+  console.log(memoOnly ? 'Running memo CRUD against the isolated local API.' : 'Running guest smoke and CRUD scenarios against the local API.');
   const result = await command(process.execPath, ['node_modules/@playwright/test/cli.js',
     ...testArgs], { env });
   if (memoOnly) verifyMemoOutput(result, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
   // Only forward controlled reporter lines; never raw application/Playwright logs.
   for (const line of result.stdout.split(/\r?\n/)) {
     if (/^(PASSED|FAILED|TIMEDOUT|SKIPPED|INTERRUPTED) [a-z-]+\.spec\.ts:\d+$/.test(line) ||
-        /^(Browser suite:|Failure category:|Failure source:|Runner error)/.test(line)) console.log(line);
+        /^(Browser suite:|Failure category:|Failure HTTP:|Failure source:|Runner error)/.test(line)) console.log(line);
   }
   checked(result, 'local browser E2E');
-  if (memoOnly) {
-    // Exercise the regular CRUD config and its line reporter using the same
-    // isolated credentials. Never forward unrestricted reporter output.
+  if (memoOnly && (/^SKIPPED /m.test(result.stdout) || !/^PASSED memo-crud\.spec\.ts:/m.test(result.stdout) && !memoGrep)) {
+    throw new Error('Isolated memo suite must execute its tests without skips.');
+  }
+  if (memoOnly && !memoCI && !memoGrep) {
+    // Exercise all non-memo shared CRUD tests against the same local fixture.
+    // Never forward the unrestricted ordinary reporter output.
     const ordinaryArgs = ['node_modules/@playwright/test/cli.js', 'test', '--config=playwright.crud.config.ts',
-      'tests/e2e/memo-crud.spec.ts', 'tests/e2e/todo-crud.spec.ts', '--workers=1', '--output', join(memoOutput, 'ordinary-crud')];
-    if (memoGrep) ordinaryArgs.push('--grep', memoGrep);
+      '--workers=1', '--output', join(memoOutput, 'ordinary-crud')];
     const ordinary = await command(process.execPath, ordinaryArgs, { env: { ...env, CI: '1' } });
     verifyMemoOutput(ordinary, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
     const summary = ordinary.stdout.replace(/\x1b\[[0-9;]*m/g, '').match(/\b\d+ (?:passed|failed|skipped|flaky)\b/g) ?? [];

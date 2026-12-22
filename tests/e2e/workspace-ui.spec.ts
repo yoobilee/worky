@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { workspace, greeting } from "./fixtures/workspace";
 import { mockMemoWrites } from "./fixtures/memoWrites";
@@ -907,7 +907,7 @@ test("재로그인으로 문서가 교체된 뒤 이전 메모 요청이 늦게 
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/auth/v1/logout**", route => route.fulfill({ status: 204 }));
-  const completed = await mockMemoWrites(page, memos, writes, async patch => {
+  const { completed } = await mockMemoWrites(page, memos, writes, async patch => {
     if (patch.work_memo === "이전 문서 입력") {
       await delayed;
       return { dropResponse: true };
@@ -1001,4 +1001,205 @@ test("서버가 메모를 저장하고 응답을 유실해도 후속 입력이 �
   await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
   expect(memos.work_memo).toBe("응답 유실 후 최신 입력");
   expect(writes).toEqual([{ work_memo: "응답 유실 입력" }, { work_memo: "응답 유실 후 최신 입력" }]);
+});
+
+// Simulate a same-account Auth notification without sending tokens out of the
+// browser or changing its persisted session. In the second mode the next
+// session read returns a stale account snapshot after notification delivery.
+async function notifyMemoAuth(page: Page, staleRead = false) {
+  await page.evaluate(stale => {
+    const cookies = document.cookie.split(/;\s*/);
+    const key = cookies.map(cookie => cookie.split("=")[0]).find(name => /^sb-.+-auth-token(?:\.0)?$/.test(name))?.replace(/\.0$/, "");
+    if (!key) throw new Error("Browser session cookie missing");
+    const chunks = cookies.filter(cookie => cookie.startsWith(`${key}=`) || cookie.startsWith(`${key}.`));
+    const encoded = chunks.sort((a, b) => a.localeCompare(b)).map(cookie => decodeURIComponent(cookie.slice(cookie.indexOf("=") + 1))).join("");
+    const decode = (value: string) => new TextDecoder().decode(Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), char => char.charCodeAt(0)));
+    const session = JSON.parse(decode(encoded.replace(/^base64-/, "")));
+    const data = { event: "SIGNED_IN", session };
+    if (!stale) {
+      const channel = new BroadcastChannel(key);
+      channel.postMessage(data);
+      channel.close();
+      return;
+    }
+    const channels = (window as Window & { memoAuthChannels?: BroadcastChannel[] }).memoAuthChannels;
+    const channel = channels?.find(channel => channel.name === key);
+    const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+    if (!channel || !descriptor?.get || !descriptor.set) throw new Error("Auth race fixture unavailable");
+    const other = { ...session, user: { ...session.user, id: crypto.randomUUID() } };
+    const bytes = new TextEncoder().encode(JSON.stringify(other));
+    const fake = "base64-" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    Object.defineProperty(document, "cookie", {
+      configurable: true,
+      get() {
+        const actual: string = descriptor.get!.call(document);
+        Reflect.deleteProperty(document, "cookie");
+        // Auth subscribers see recovery before the pending getSession resolves
+        // with the mismatched snapshot; actual persisted cookies stay intact.
+        channel.dispatchEvent(new MessageEvent("message", { data }));
+        return [...actual.split(/;\s*/).filter(cookie => !cookie.startsWith(`${key}=`) && !cookie.startsWith(`${key}.`)), `${key}=${fake}`].join("; ");
+      },
+      set(value: string) { descriptor.set!.call(document, value); },
+    });
+  }, staleRead);
+}
+
+test("비활성 메모 탭 충돌을 유지하고 이전 화면의 해결 선택으로 최신 서버 값을 덮지 않는다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  const mock = await mockMemoWrites(page, memos, writes);
+  await page.goto("/todo");
+  const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  await expect(memo).toHaveValue("기존 업무");
+  await memo.fill("로컬 작성 내용");
+  mock.remoteEdit("work_memo", "서버 A");
+  await page.getByRole("button", { name: "회의 메모", exact: true }).click();
+  const conflictTab = page.getByRole("button", { name: /업무 메모.*충돌/ });
+  await expect(conflictTab).toBeVisible();
+  await page.locator('nav a[href="/"]').first().click();
+  await page.locator('nav a[href="/todo"]').first().click();
+  // Navigation may preserve the active tab. Select the conflicted field before
+  // checking its draft and then verify the inactive badge again.
+  await page.getByRole("button", { name: /^업무 메모/ }).click();
+  await expect(memo).toHaveValue("로컬 작성 내용");
+  await page.getByRole("button", { name: "회의 메모", exact: true }).click();
+  await expect(conflictTab).toBeVisible();
+  await conflictTab.focus();
+  await page.keyboard.press("Enter");
+  const reapply = page.getByRole("button", { name: "내 입력으로 다시 저장", exact: true });
+  await expect(page.getByText("서버 A", { exact: true })).toBeVisible();
+  // Capture the mounted React handler from the committed A render. Invoke it
+  // after B renders to deterministically exercise a delayed A event handler.
+  await reapply.evaluate(button => {
+    const key = Object.keys(button).find(key => key.startsWith("__reactProps$"));
+    const props = key && (button as unknown as Record<string, { onClick?: () => void }>)[key];
+    if (!props || !props.onClick) throw new Error("React click handler missing");
+    (window as Window & { previousMemoChoice?: () => void }).previousMemoChoice = props.onClick;
+  });
+  mock.remoteEdit("work_memo", "서버 B");
+  await notifyMemoAuth(page);
+  await expect(page.getByText("서버 B", { exact: true })).toBeVisible();
+  await page.evaluate(() => (window as Window & { previousMemoChoice?: () => void }).previousMemoChoice!());
+  await expect(memo).toHaveValue("로컬 작성 내용");
+  expect(writes).toHaveLength(1);
+  expect(memos.work_memo).toBe("서버 B");
+  mock.remoteEdit("work_memo", "서버 C");
+  await reapply.click();
+  await expect(page.getByText("서버 C", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("서버 C");
+  await reapply.click();
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("로컬 작성 내용");
+});
+
+test("영문 메모 충돌 탭도 키보드로 접근하고 서버 내용을 확인할 수 있다", async ({ page }) => {
+  const { settings } = await workspace(page);
+  settings.language = "en";
+  const memos = { work_memo: "Original work", meeting_memo: "Original meeting", personal_memo: "Original personal" };
+  const mock = await mockMemoWrites(page, memos, []);
+  await page.goto("/todo");
+  const editor = page.getByPlaceholder("Write freely...");
+  await expect(editor).toHaveValue("Original work");
+  await editor.fill("Local work");
+  mock.remoteEdit("work_memo", "Remote work");
+  await page.getByRole("button", { name: "Meeting Memo", exact: true }).click();
+  const conflictTab = page.getByRole("button", { name: /Work Memo.*Conflict/i });
+  await expect(conflictTab).toHaveAttribute("aria-pressed", "false");
+  await conflictTab.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("Remote work", { exact: true })).toBeVisible();
+  await expect(editor).toHaveValue("Local work");
+  await page.getByRole("button", { name: "Use server text", exact: true }).click();
+  await expect(editor).toHaveValue("Remote work");
+});
+
+test("메모 인증 복구 이벤트가 먼저 도착해도 마운트된 편집기가 재연결된다", async ({ page }) => {
+  await page.addInitScript(() => {
+    const NativeBroadcastChannel = window.BroadcastChannel;
+    const channels: BroadcastChannel[] = [];
+    (window as Window & { memoAuthChannels?: BroadcastChannel[] }).memoAuthChannels = channels;
+    window.BroadcastChannel = class extends NativeBroadcastChannel {
+      constructor(name: string) { super(name); channels.push(this); }
+    };
+  });
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  await mockMemoWrites(page, memos, writes);
+  await page.goto("/todo");
+  const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  await expect(memo).toHaveValue("기존 업무");
+  const time = new Date();
+  await page.clock.install({ time });
+  await page.clock.pauseAt(new Date(time.getTime() + 1000));
+  await memo.fill("다른 계정 확인 중 입력", { force: true });
+  await notifyMemoAuth(page, true);
+  await page.clock.runFor(500);
+  await expect(memo).toHaveValue("기존 업무");
+  await expect(memo).toBeEnabled();
+  expect(writes).toEqual([]);
+  await memo.fill("복구 후 저장", { force: true });
+  await page.clock.runFor(500);
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(writes).toEqual([{ work_memo: "복구 후 저장" }]);
+  expect(memos.work_memo).toBe("복구 후 저장");
+
+  let unavailable = true;
+  await page.route("**/rest/v1/memos?**", async route => {
+    if (unavailable && route.request().method() === "GET") {
+      // Auth recovery can leave reads forbidden. Use a non-retryable response
+      // here so the paused browser clock does not stall PostgREST retries.
+      await route.fulfill({ status: 403, json: { message: "memo read unavailable" } });
+    } else await route.fallback();
+  });
+  await memo.fill("다시 인증 확인 중", { force: true });
+  await notifyMemoAuth(page, true);
+  await page.clock.runFor(500);
+  await expect(memo).toBeDisabled();
+  await expect(page.getByText("저장 실패", { exact: true })).toBeVisible();
+  unavailable = false;
+  await page.getByRole("button", { name: "다시 저장", exact: true }).click({ force: true });
+  await expect(memo).toBeEnabled();
+  await expect(memo).toHaveValue("복구 후 저장");
+  await memo.fill("수동 복구 후 저장", { force: true });
+  await page.clock.runFor(500);
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("수동 복구 후 저장");
+});
+
+test("메모 타임아웃 후 실제 저장 확인은 이전 실패 토스트만 정리한다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "기존 회의", personal_memo: "기존 개인" };
+  const writes: Record<string, string>[] = [];
+  let release!: () => void;
+  const response = new Promise<void>(resolve => { release = resolve; });
+  await mockMemoWrites(page, memos, writes, patch => {
+    if (patch.work_memo === "실제 저장") return { delayResponse: response };
+    if (patch.work_memo === "새 실패") return { status: 503, json: { message: "forced write failure" } };
+  });
+  try {
+    await page.goto("/todo");
+    const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+    await expect(memo).toHaveValue("기존 업무");
+    const time = new Date();
+    await page.clock.install({ time });
+    await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    await memo.fill("실제 저장", { force: true });
+    await page.clock.runFor(500);
+    await expect.poll(() => memos.work_memo).toBe("실제 저장");
+    await page.clock.runFor(10_000);
+    const failure = page.getByText("메모 저장에 실패했습니다.", { exact: true });
+    await expect(failure).toBeVisible();
+    await notifyMemoAuth(page);
+    await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+    await expect(failure).toHaveCount(0);
+    await memo.fill("새 실패", { force: true });
+    await page.clock.runFor(500);
+    await expect(failure).toBeVisible();
+    release();
+    await expect(page.getByText("저장 실패", { exact: true })).toBeVisible();
+    await expect(failure).toBeVisible();
+    expect(memos.work_memo).toBe("실제 저장");
+  } finally { release(); }
 });

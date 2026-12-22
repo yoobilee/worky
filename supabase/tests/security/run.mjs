@@ -278,6 +278,76 @@ try {
         RAISE EXCEPTION 'blank first field write must still claim a revision'; END IF;
     END $$; ROLLBACK;`, 'blank first insert');
   pass('blank first write claims its field while leaving other fields untouched');
+  // Deployment design probe only. The RPC and privilege change are rolled
+  // back together; the current app still uses direct conditional writes.
+  run(`BEGIN;
+    INSERT INTO public.memos(user_id,work_memo) VALUES ('${actorA}','newest');
+    CREATE FUNCTION public.test_save_memo_field(p_field text, p_value text, p_id uuid, p_version uuid, p_mutation uuid)
+    RETURNS SETOF public.memos LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+    DECLARE owner_id uuid := auth.uid();
+    BEGIN
+      IF owner_id IS NULL OR p_field IS NULL OR p_field NOT IN ('work_memo','meeting_memo','personal_memo')
+        OR p_value IS NULL OR p_mutation IS NULL OR (p_id IS NULL AND p_version IS NOT NULL) THEN
+        RAISE EXCEPTION 'invalid memo save' USING ERRCODE = '22023';
+      END IF;
+      IF p_id IS NULL THEN
+        RETURN QUERY EXECUTE pg_catalog.format('INSERT INTO public.memos(user_id,%I,%I) VALUES ($1,$2,$3) ON CONFLICT(user_id) DO NOTHING RETURNING *',p_field,p_field || '_mutation')
+          USING owner_id,p_value,p_mutation;
+      ELSE
+        RETURN QUERY EXECUTE pg_catalog.format('UPDATE public.memos SET %I=$1,%I=$2 WHERE user_id=$3 AND id=$4 AND %I IS NOT DISTINCT FROM $5 RETURNING *',p_field,p_field || '_mutation',p_field || '_version')
+          USING p_value,p_mutation,owner_id,p_id,p_version;
+      END IF;
+    END $$;
+    REVOKE ALL ON FUNCTION public.test_save_memo_field(text,text,uuid,uuid,uuid) FROM PUBLIC, anon, authenticated;
+    GRANT EXECUTE ON FUNCTION public.test_save_memo_field(text,text,uuid,uuid,uuid) TO authenticated;
+    REVOKE INSERT, UPDATE ON TABLE public.memos FROM authenticated;
+    ${asA}
+    DO $$ DECLARE current_id uuid; current_version uuid; saved_version uuid; mutation uuid := gen_random_uuid();
+    BEGIN
+      IF has_any_column_privilege('authenticated','public.memos','INSERT') OR has_any_column_privilege('authenticated','public.memos','UPDATE') THEN
+        RAISE EXCEPTION 'direct memo write privileges remain'; END IF;
+      IF has_function_privilege('anon','public.test_save_memo_field(text,text,uuid,uuid,uuid)','EXECUTE') THEN
+        RAISE EXCEPTION 'anonymous RPC access'; END IF;
+      BEGIN
+        INSERT INTO public.memos(user_id,work_memo) VALUES ('${actorA}','legacy') ON CONFLICT(user_id) DO UPDATE SET work_memo=EXCLUDED.work_memo;
+        RAISE EXCEPTION 'legacy upsert unexpectedly allowed';
+      EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+      BEGIN
+        UPDATE public.memos SET work_memo='legacy' WHERE user_id='${actorA}';
+        RAISE EXCEPTION 'legacy update unexpectedly allowed';
+      EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+      IF (SELECT work_memo FROM public.memos WHERE user_id='${actorA}') IS DISTINCT FROM 'newest' THEN
+        RAISE EXCEPTION 'blocked writer changed memo or read access was lost'; END IF;
+      SELECT id,work_memo_version INTO current_id,current_version FROM public.memos;
+      SELECT work_memo_version INTO saved_version FROM public.test_save_memo_field('work_memo','via RPC',current_id,current_version,mutation);
+      IF saved_version IS NULL OR saved_version IS NOT DISTINCT FROM current_version THEN RAISE EXCEPTION 'RPC did not advance revision'; END IF;
+      IF EXISTS (SELECT 1 FROM public.test_save_memo_field('work_memo','stale',current_id,current_version,gen_random_uuid())) THEN
+        RAISE EXCEPTION 'RPC allowed stale version'; END IF;
+      SELECT work_memo_version INTO current_version FROM public.test_save_memo_field('work_memo','',current_id,saved_version,gen_random_uuid()) WHERE work_memo='';
+      IF current_version IS NULL OR current_version IS NOT DISTINCT FROM saved_version THEN RAISE EXCEPTION 'RPC clear failed'; END IF;
+      BEGIN
+        PERFORM public.test_save_memo_field('user_id','invalid',current_id,NULL,gen_random_uuid());
+        RAISE EXCEPTION 'RPC accepted arbitrary field';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+      PERFORM set_config('request.jwt.claim.sub','${actorB}',true);
+      IF EXISTS (SELECT 1 FROM public.test_save_memo_field('work_memo','cross owner',current_id,current_version,gen_random_uuid())) THEN
+        RAISE EXCEPTION 'RPC allowed cross owner'; END IF;
+      IF NOT EXISTS (SELECT 1 FROM public.test_save_memo_field('meeting_memo','first',NULL,NULL,gen_random_uuid()) WHERE user_id='${actorB}' AND work_memo_version IS NULL) THEN
+        RAISE EXCEPTION 'RPC first insert failed'; END IF;
+      IF EXISTS (SELECT 1 FROM public.test_save_memo_field('meeting_memo','duplicate',NULL,NULL,gen_random_uuid())) THEN
+        RAISE EXCEPTION 'RPC allowed duplicate insert'; END IF;
+      PERFORM set_config('request.jwt.claim.sub','',true);
+      BEGIN
+        PERFORM public.test_save_memo_field('work_memo','no owner',NULL,NULL,gen_random_uuid());
+        RAISE EXCEPTION 'RPC accepted missing Auth identity';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+    END $$;
+    RESET ROLE; SET LOCAL ROLE service_role;
+    UPDATE public.memos SET work_memo='trusted' WHERE user_id='${actorA}';
+    DO $$ BEGIN IF (SELECT work_memo FROM public.memos WHERE user_id='${actorA}') IS DISTINCT FROM 'trusted' THEN
+      RAISE EXCEPTION 'trusted service write failed'; END IF; END $$;
+    ROLLBACK;`, 'transactional legacy memo write gate probe');
+  pass('transactional write gate blocks legacy writes; conditional RPC allows owner insert/update/clear and denies stale, foreign and invalid fields; service writes remain available');
   assertSQL(`(SELECT count(*) FROM public.members)=1 AND (SELECT count(*) FROM public.seating_desks)=1`, 'authenticated cannot read other owner rows', asA);
   run(`BEGIN; ${asA} INSERT INTO public.seating_desks(user_id,member_id) VALUES ('${actorA}','${memberA}'), ('${actorA}',NULL); UPDATE public.seating_desks SET x=10,member_id=NULL WHERE id='${deskA}'; UPDATE public.seating_desks SET member_id='${memberA}' WHERE id='${deskA}'; ROLLBACK;`, 'valid desk CRUD');
   pass('same-owner and NULL member INSERT/UPDATE allowed');

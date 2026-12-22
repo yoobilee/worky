@@ -3,7 +3,8 @@ import { createClient } from "@/lib/supabase/client";
 
 export type { MemoField } from "./db/memos";
 type SaveStatus = "idle" | "saving" | "saved" | "failed" | "conflict";
-type MemoState = { value: string; status: SaveStatus; loaded: boolean; serverValue?: string };
+export type MemoConflict = Readonly<MemoVersion>;
+type MemoState = { value: string; status: SaveStatus; loaded: boolean; conflict?: MemoConflict };
 export type MemoSnapshot = Record<MemoField, MemoState>;
 
 export const EMPTY_MEMOS: MemoSnapshot = {
@@ -21,7 +22,8 @@ type Slot = {
   pending?: Attempt;
   active?: { attempt: Attempt; controller: AbortController };
   uncertain?: UncertainWrite;
-  conflict?: MemoVersion;
+  conflict?: MemoConflict;
+  strictBase?: boolean;
   savedTimer?: Timer;
   generation: number;
 };
@@ -71,15 +73,22 @@ function confirms(base: MemoVersion, version: MemoVersion, attempt: UncertainWri
     version.mutation === attempt.mutation && version.value === attempt.value;
 }
 
+function untouchedNewRow(base: MemoVersion, latest: MemoVersion) {
+  return base.id === null && latest.id !== null && latest.revision === null && latest.value === "";
+}
+
+function sameConflict(a: MemoConflict, b: MemoConflict) {
+  return sameVersion(a, b) && a.value === b.value && a.mutation === b.mutation;
+}
+
 function canFollow(base: MemoVersion, latest: MemoVersion, uncertain?: UncertainWrite) {
   // A competing first insert is safe only if this field is demonstrably
   // untouched. Otherwise only a known local predecessor may advance the base.
-  return (base.id === null && latest.id !== null && latest.revision === null && latest.value === "") ||
-    confirms(base, latest, uncertain);
+  return untouchedNewRow(base, latest) || confirms(base, latest, uncertain);
 }
 
 async function saveField(userId: string, field: MemoField, base: MemoVersion, attempt: UncertainWrite,
-  uncertain: UncertainWrite | undefined, signal: AbortSignal): Promise<SaveResult> {
+  uncertain: UncertainWrite | undefined, strictBase: boolean, signal: AbortSignal): Promise<SaveResult> {
   for (let index = 0; index < 2; index += 1) {
     await verifySession(userId, signal);
     let written: MemoVersion | null;
@@ -93,7 +102,7 @@ async function saveField(userId: string, field: MemoField, base: MemoVersion, at
       const latest = fieldVersion(await getMemoRow(userId, signal), field);
       signal.throwIfAborted();
       if (confirms(base, latest, attempt)) return { kind: "saved", version: latest };
-      if (!sameVersion(base, latest) && !canFollow(base, latest, uncertain)) return { kind: "conflict", version: latest };
+      if (!sameVersion(base, latest) && (strictBase || !canFollow(base, latest, uncertain))) return { kind: "conflict", version: latest };
       throw error;
     }
     signal.throwIfAborted();
@@ -102,7 +111,7 @@ async function saveField(userId: string, field: MemoField, base: MemoVersion, at
     const latest = fieldVersion(await getMemoRow(userId, signal), field);
     signal.throwIfAborted();
     if (confirms(base, latest, attempt)) return { kind: "saved", version: latest };
-    if (index === 0 && canFollow(base, latest, uncertain)) {
+    if (index === 0 && !strictBase && canFollow(base, latest, uncertain)) {
       base = latest;
       continue;
     }
@@ -114,13 +123,14 @@ async function saveField(userId: string, field: MemoField, base: MemoVersion, at
 // Each field has one active request and one replaceable debounced draft. A
 // retained store can refresh other fields without awaiting any active write.
 class MemoAutosave {
-  ready: Promise<void> = Promise.resolve();
+  ready: Promise<boolean> = Promise.resolve(false);
   private snapshot = EMPTY_MEMOS;
   private readonly slots: Record<MemoField, Slot> = {
     work_memo: { generation: 0 }, meeting_memo: { generation: 0 }, personal_memo: { generation: 0 },
   };
-  private readonly listeners = new Set<(snapshot: MemoSnapshot) => void>();
+  private readonly listeners = new Set<(snapshot: MemoSnapshot, disposed: boolean) => void>();
   private refreshController?: AbortController;
+  private refreshRequested = false;
   private unsubscribeAuth = () => {};
   private disposed = false;
 
@@ -132,7 +142,11 @@ class MemoAutosave {
       // Keep the draft and bound actual auth checks when a write is requested.
       else if (session?.user.id === userId && this.listeners.size && event !== "INITIAL_SESSION") {
         // Supabase auth callbacks must not await/reenter auth inside its lock.
-        queueMicrotask(() => { if (!this.disposed && this.listeners.size) void this.refresh(); });
+        queueMicrotask(() => {
+          if (this.disposed || !this.listeners.size) return;
+          if (this.refreshController) this.refreshRequested = true;
+          else void this.refresh();
+        });
       }
     });
     this.unsubscribeAuth = () => subscription.unsubscribe();
@@ -141,10 +155,14 @@ class MemoAutosave {
 
   getSnapshot() { return this.snapshot; }
 
-  subscribe(listener: (snapshot: MemoSnapshot) => void) {
+  subscribe(listener: (snapshot: MemoSnapshot, disposed: boolean) => void) {
+    if (this.disposed) {
+      listener(this.snapshot, true);
+      return () => {};
+    }
     const first = this.listeners.size === 0;
     this.listeners.add(listener);
-    listener(this.snapshot);
+    listener(this.snapshot, this.disposed);
     if (first) void this.refresh();
     return () => {
       this.listeners.delete(listener);
@@ -153,6 +171,7 @@ class MemoAutosave {
         // keep a chain of component hydration continuations.
         this.refreshController?.abort();
         this.refreshController = undefined;
+        this.refreshRequested = false;
       }
       this.releaseIfIdle();
     };
@@ -168,22 +187,29 @@ class MemoAutosave {
       await verifySession(userId, signal);
       return getMemoRow(userId, signal);
     }).then(row => {
-      if (this.disposed || this.refreshController !== controller) return;
+      if (this.disposed || this.refreshController !== controller) return false;
       MEMO_FIELDS.forEach((field, index) => {
         const slot = this.slots[field];
         if (slot.active || slot.generation !== generation[index]) return;
         const latest = fieldVersion(row, field);
         const state = this.snapshot[field];
         if (slot.base && (slot.pending || state.status === "failed" || state.status === "conflict")) {
-          if (confirms(slot.base, latest, slot.uncertain)) {
+          if (slot.conflict) {
+            if (!sameConflict(slot.conflict, latest)) this.markConflict(field, latest, state.value);
+          } else if (confirms(slot.base, latest, slot.uncertain)) {
             slot.base = latest;
             slot.uncertain = undefined;
-            if (!slot.pending && state.value === latest.value) this.markSaved(field, latest);
+            slot.strictBase = false;
+            // The failed clear may temporarily display its restored text. A
+            // confirmed mutation still represents the latest attempt when
+            // there is no newer pending or active operation.
+            if (!slot.pending) this.markSaved(field, latest);
+          } else if (!slot.strictBase && untouchedNewRow(slot.base, latest)) {
+            // Another field created the row. Keep this field's draft and timer.
+            slot.base = latest;
           } else if (!sameVersion(slot.base, latest)) {
             const value = slot.pending?.restore ?? state.value;
             this.markConflict(field, latest, value);
-          } else if (slot.conflict) {
-            this.markConflict(field, latest, state.value);
           }
           return;
         }
@@ -191,14 +217,22 @@ class MemoAutosave {
         slot.base = latest;
         this.setField(field, { value: latest.value, loaded: true, status: "idle" });
       });
+      return true;
     }).catch(error => {
-      if (this.disposed || this.refreshController !== controller) return;
-      if (error instanceof AccountChanged) { this.dispose(); return; }
+      if (this.disposed || this.refreshController !== controller) return false;
+      if (error instanceof AccountChanged) { this.dispose(); return false; }
       for (const field of MEMO_FIELDS) {
         if (!this.slots[field].base) this.setField(field, { value: "", loaded: false, status: "failed" });
       }
+      return false;
     }).finally(() => {
-      if (this.refreshController === controller) this.refreshController = undefined;
+      if (this.refreshController === controller) {
+        this.refreshController = undefined;
+        if (this.refreshRequested) {
+          this.refreshRequested = false;
+          if (!this.disposed && this.listeners.size) void this.refresh();
+        }
+      }
       this.releaseIfIdle();
     });
     return this.ready;
@@ -225,24 +259,34 @@ class MemoAutosave {
     this.edit(field, this.snapshot[field].value, onFailure);
   }
 
-  reapply(field: MemoField, onFailure: () => void) {
+  reapply(field: MemoField, onFailure: () => void, displayed: MemoConflict) {
     const slot = this.slots[field];
-    if (this.disposed || !slot.conflict) return;
-    slot.base = slot.conflict;
+    if (this.disposed || !slot.conflict || !sameConflict(slot.conflict, displayed)) return false;
+    slot.base = displayed;
     slot.conflict = undefined;
     slot.uncertain = undefined;
+    slot.strictBase = true;
     this.schedule(field, this.snapshot[field].value, onFailure, 0);
+    return true;
   }
 
-  useServer(field: MemoField) {
+  async useServer(field: MemoField, displayed: MemoConflict) {
     const slot = this.slots[field];
-    if (this.disposed || !slot.conflict) return;
+    if (this.disposed || !slot.conflict || !sameConflict(slot.conflict, displayed)) return;
+    const draft = this.snapshot[field].value;
+    const generation = slot.generation;
+    // Discard the draft only after confirming the server choice still refers
+    // to the displayed version; a failed read or new conflict keeps it intact.
+    if (this.refreshController) await this.ready;
+    if (this.disposed || !slot.conflict || !sameConflict(slot.conflict, displayed)) return;
+    if (!await this.refresh() || this.disposed || !slot.conflict ||
+      !sameConflict(slot.conflict, displayed) || slot.generation !== generation || this.snapshot[field].value !== draft) return;
     slot.generation += 1;
-    slot.base = slot.conflict;
+    slot.base = displayed;
     slot.conflict = undefined;
     slot.uncertain = undefined;
+    slot.strictBase = false;
     this.setField(field, { value: slot.base.value, loaded: true, status: "idle" });
-    void this.refresh();
   }
 
   private schedule(field: MemoField, value: string, onFailure: () => void, delay: number, restore?: string) {
@@ -274,7 +318,8 @@ class MemoAutosave {
     const { base, uncertain } = slot;
     // The bounded operation captures only immutable request data.
     const mutation = { value: attempt.value, mutation: attempt.mutation };
-    void bounded(controller, signal => saveField(userId, field, base, mutation, uncertain, signal)).then(result => {
+    const strictBase = slot.strictBase === true;
+    void bounded(controller, signal => saveField(userId, field, base, mutation, uncertain, strictBase, signal)).then(result => {
       if (this.disposed) return;
       if (result.kind === "conflict") {
         const value = slot.pending?.restore ?? slot.pending?.value ?? attempt.restore ?? attempt.value;
@@ -282,6 +327,7 @@ class MemoAutosave {
       } else {
         slot.base = result.version;
         slot.uncertain = undefined;
+        slot.strictBase = false;
         if (!slot.pending) this.markSaved(field, result.version);
       }
     }).catch(error => {
@@ -306,8 +352,9 @@ class MemoAutosave {
     const slot = this.slots[field];
     this.cancelPending(slot);
     clearTimeout(slot.savedTimer);
-    slot.conflict = latest;
-    this.setField(field, { value, loaded: true, status: "conflict", serverValue: latest.value });
+    slot.strictBase = false;
+    slot.conflict = Object.freeze({ ...latest });
+    this.setField(field, { value, loaded: true, status: "conflict", conflict: slot.conflict });
   }
 
   private markSaved(field: MemoField, version: MemoVersion) {
@@ -320,7 +367,7 @@ class MemoAutosave {
     }, 2000);
   }
 
-  private publish() { for (const listener of this.listeners) listener(this.snapshot); }
+  private publish() { for (const listener of this.listeners) listener(this.snapshot, this.disposed); }
 
   private setField(field: MemoField, state: MemoState) {
     this.snapshot = { ...this.snapshot, [field]: state };

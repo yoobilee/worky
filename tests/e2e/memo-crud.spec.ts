@@ -5,11 +5,15 @@ import WebSocket from "ws";
 
 import type { Database } from "../../src/types/supabase";
 import { workspace, greeting } from "./fixtures/workspace";
-import { memoResponseIds, safeMemoRequest } from "./fixtures/safeMemoRequest";
+import { memoResponseIds, safeMemoErrorCode, safeMemoRequest } from "./fixtures/safeMemoRequest";
 
 const APP_URL = "http://127.0.0.1:3000";
 const GUEST_EMAIL = "guest@worky-demo.com";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+if (process.env.WORKY_LOCAL_SECURITY_E2E !== "1" || process.env.NEXT_PUBLIC_SUPABASE_URL !== "http://127.0.0.1:55321") {
+  throw new Error("Memo CRUD requires the migrated disposable local Auth/API fixture.");
+}
 
 type MemoClient = SupabaseClient<Database>;
 type MemoRow = Database["public"]["Tables"]["memos"]["Row"];
@@ -137,23 +141,22 @@ type MemoFixture = AuthenticatedTestUser & {
   updatedText: string;
 };
 
-async function readMemo(fixture: MemoFixture) {
+async function readMemo(fixture: Pick<AuthenticatedTestUser, "supabase" | "user">) {
   const { data, error } = await fixture.supabase.from("memos")
     .select("id, updated_at, user_id, work_memo, meeting_memo, personal_memo, work_memo_version, meeting_memo_version, personal_memo_version, work_memo_mutation, meeting_memo_mutation, personal_memo_mutation")
     .eq("user_id", fixture.user.id)
     .maybeSingle();
-  if (error) throw new Error("Memo read failed.");
+  if (error) throw new Error(`Memo read failed${safeMemoErrorCode(error)}`);
   return data;
 }
 
 async function restoreOriginalMemo(fixture: MemoFixture) {
   const restoredWorkMemo = fixture.originalExists ? fixture.originalWorkMemo : "";
-  const isolated = process.env.WORKY_LOCAL_SECURITY_E2E === "1" && fixture.supabaseUrl === "http://127.0.0.1:55321";
   const { data, error } = await fixture.supabase.from("memos")
     .upsert(
       { user_id: fixture.user.id, work_memo: restoredWorkMemo,
-        ...(isolated ? { meeting_memo: fixture.originalExists ? fixture.originalMeetingMemo : "",
-          personal_memo: fixture.originalExists ? fixture.originalPersonalMemo : "" } : {}) },
+        meeting_memo: fixture.originalExists ? fixture.originalMeetingMemo : "",
+        personal_memo: fixture.originalExists ? fixture.originalPersonalMemo : "" },
       { onConflict: "user_id" },
     )
     .select("user_id, work_memo, meeting_memo, personal_memo")
@@ -315,7 +318,10 @@ function isMemoResponse(response: Response, fixture: MemoFixture, method: "GET" 
 
 async function expectSuccessfulResponse(pending: Promise<Response>, stage: string) {
   const response = await pending;
-  expect(response.ok(), `${stage}: HTTP ${response.status()}`).toBeTruthy();
+  if (!response.ok()) {
+    const body: unknown = await response.json().catch(() => null);
+    throw new Error(`${stage}: HTTP ${response.status()}${safeMemoErrorCode(body)}`);
+  }
   expect((await response.finished()) === null, `${stage}: response must finish`).toBe(true);
   return response;
 }
@@ -341,6 +347,44 @@ async function openWorkMemo(page: Page, memo: MemoFixture) {
   await expect(textarea).toHaveValue(memo.originalWorkMemo ?? "");
   return textarea;
 }
+
+base("격리 PostgREST 최초 메모 행 동시 삽입에서 서로 다른 필드를 보존한다", async () => {
+  // Use a fresh Auth user so retries and a different test order cannot leave
+  // an existing row behind. The isolated stack removes this account on exit.
+  const { url: supabaseUrl, anonKey } = requiredEnvironment();
+  const supabase = createClient<Database>(supabaseUrl, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    realtime: { transport: WebSocket as unknown as typeof globalThis.WebSocket },
+  });
+  const { data, error } = await supabase.auth.signUp({
+    email: `first-memo-${crypto.randomUUID()}@example.test`, password: crypto.randomUUID(),
+  });
+  if (error || !data.user || !data.session) throw new Error("Fresh isolated memo account creation failed");
+  const memo = { supabase, user: data.user, accessToken: data.session.access_token, anonKey, supabaseUrl };
+  expect(await readMemo(memo)).toBeNull();
+  const fields = ["work_memo", "meeting_memo"] as const;
+  const headers = { apikey: memo.anonKey, authorization: `Bearer ${memo.accessToken}`, "content-type": "application/json" };
+  const insert = new URL("/rest/v1/memos?on_conflict=user_id&select=id", memo.supabaseUrl);
+  const attempts = fields.map(field => safeMemoRequest(insert.href, {
+    method: "POST", headers: { ...headers, prefer: "resolution=ignore-duplicates,return=representation" },
+    body: JSON.stringify({ user_id: memo.user.id, [field]: field, [`${field}_mutation`]: crypto.randomUUID() }),
+  }).then(memoResponseIds));
+  const results = await Promise.all(attempts);
+  expect(results.map(ids => ids.length).sort()).toEqual([0, 1]);
+  const initial = (await readMemo(memo))!;
+  const loser = fields[results[0].length ? 1 : 0];
+  expect(initial[loser]).toBe("");
+  expect(initial[`${loser}_version`]).toBeNull();
+  const patch = new URL("/rest/v1/memos?select=id", memo.supabaseUrl);
+  patch.searchParams.set("user_id", `eq.${memo.user.id}`);
+  patch.searchParams.set("id", `eq.${initial.id}`);
+  patch.searchParams.set(`${loser}_version`, "is.null");
+  expect(memoResponseIds(await safeMemoRequest(patch.href, {
+    method: "PATCH", headers: { ...headers, prefer: "return=representation" },
+    body: JSON.stringify({ [loser]: loser, [`${loser}_mutation`]: crypto.randomUUID() }),
+  }))).toEqual([initial.id]);
+  expect(await readMemo(memo)).toMatchObject({ work_memo: "work_memo", meeting_memo: "meeting_memo" });
+});
 
 test("테스트 계정이 업무 메모를 저장·수정·초기화하고 새로고침 결과를 확인한다", async ({ page, memo }) => {
   const textarea = await openWorkMemo(page, memo);
@@ -516,8 +560,6 @@ for (const oldFinishesFirst of [false, true]) {
 }
 
 base("격리된 Supabase에서 실제 로그아웃·재로그인 후 지연된 이전 메모 요청을 거부한다", async ({ page }) => {
-  base.skip(process.env.WORKY_LOCAL_SECURITY_E2E !== "1" || process.env.NEXT_PUBLIC_SUPABASE_URL !== "http://127.0.0.1:55321",
-    "Only the disposable local Auth/API fixture may revoke guest sessions or write guest memos.");
   await workspace(page);
   const older = `local older ${crypto.randomUUID()}`;
   const latest = `local latest ${crypto.randomUUID()}`;
@@ -580,14 +622,12 @@ base("메모 인증값이 포함된 요청 실패를 안전한 오류로 변환�
     headers: { authorization: `Bearer ${syntheticToken}` },
   }).then(() => false, (error: Error) => error.message === "Memo HTTP request failed (network or timeout)" && !error.cause);
   expect(actualFailure).toBe(true);
+  expect(safeMemoErrorCode({ code: "42703", message: `column memos.work_memo_version does not exist ${syntheticToken}` })).toBe(" (42703, missing column work_memo_version)");
+  expect(safeMemoErrorCode({ code: syntheticToken, message: syntheticToken })).toBe("");
 });
 
 test.describe("격리된 메모 동시성 검증", () => {
-  test.skip(process.env.WORKY_LOCAL_SECURITY_E2E !== "1" || process.env.NEXT_PUBLIC_SUPABASE_URL !== "http://127.0.0.1:55321",
-    "Concurrent editing runs only with the disposable local API.");
   test("격리 Auth/API의 두 활성 문서에서 같은 메모 충돌과 다른 필드의 동시 저장을 검증한다", async ({ page, context, memo }) => {
-    test.skip(process.env.WORKY_LOCAL_SECURITY_E2E !== "1" || memo.supabaseUrl !== "http://127.0.0.1:55321",
-      "Concurrent editing writes only to the disposable local account.");
     const first = await openWorkMemo(page, memo);
     const saved = page.getByText(/^(방금 저장됨 ✓|Saved ✓)$/);
     await first.fill(memo.createdText);
@@ -638,8 +678,6 @@ test.describe("격리된 메모 동시성 검증", () => {
   });
 
   test("격리 PostgREST에서 동시 조건부 갱신과 중복 요청을 원자적으로 처리한다", async ({ memo }) => {
-    test.skip(process.env.WORKY_LOCAL_SECURITY_E2E !== "1" || memo.supabaseUrl !== "http://127.0.0.1:55321",
-      "Concurrent writes require the disposable local API.");
     const { error } = await memo.supabase.from("memos").upsert({ user_id: memo.user.id, work_memo: memo.createdText }, { onConflict: "user_id" });
     if (error) throw new Error("Concurrent memo fixture initialization failed");
     const initial = (await readMemo(memo))!;

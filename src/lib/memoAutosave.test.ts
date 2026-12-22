@@ -205,10 +205,10 @@ describe("memo autosave lifecycle and field conflicts", () => {
     remote("work_memo", "newer remote"); stalled.resolve(); await tick(0);
     expect(writeMemoField).toHaveBeenCalledOnce();
     expect(current("user-a", "work_memo").value).toBe("newer remote");
-    expect(store.getSnapshot().work_memo).toMatchObject({ value: "older draft", status: "conflict", serverValue: "newer remote" });
+    expect(store.getSnapshot().work_memo).toMatchObject({ value: "older draft", status: "conflict", conflict: { value: "newer remote" } });
     store.edit("work_memo", "edited draft", vi.fn()); await tick();
     expect(writeMemoField).toHaveBeenCalledOnce();
-    store.reapply("work_memo", vi.fn()); await tick(0);
+    store.reapply("work_memo", vi.fn(), store.getSnapshot().work_memo.conflict!); await tick(0);
     expect(current("user-a", "work_memo").value).toBe("edited draft");
   });
 
@@ -216,12 +216,68 @@ describe("memo autosave lifecycle and field conflicts", () => {
     const { store } = acquire(); await store.ready;
     store.edit("work_memo", "older draft", vi.fn());
     remote("work_memo", "changed"); remote("work_memo", "existing"); await tick();
-    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", serverValue: "existing", value: "older draft" });
-    remote("work_memo", "changed again"); store.reapply("work_memo", vi.fn()); await tick(0);
-    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", serverValue: "changed again", value: "older draft" });
-    store.useServer("work_memo"); await store.ready;
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", conflict: { value: "existing" }, value: "older draft" });
+    const shown = store.getSnapshot().work_memo.conflict!;
+    remote("work_memo", "changed again"); store.reapply("work_memo", vi.fn(), shown); await tick(0);
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", conflict: { value: "changed again" }, value: "older draft" });
+    await store.useServer("work_memo", store.getSnapshot().work_memo.conflict!);
     expect(store.getSnapshot().work_memo).toMatchObject({ status: "idle", value: "changed again" });
   });
+
+  it("rejects a choice from an earlier conflict render after consecutive refreshes", async () => {
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "local draft", vi.fn());
+    remote("work_memo", "shown A"); await tick();
+    const shown = store.getSnapshot().work_memo.conflict!;
+    expect(Object.isFrozen(shown)).toBe(true);
+    remote("work_memo", "B"); await store.refresh();
+    remote("work_memo", "C"); await store.refresh();
+    const count = writeMemoField.mock.calls.length;
+    // Simulate the click handler from the still-displayed React render.
+    store.reapply("work_memo", vi.fn(), shown); await tick(0);
+    await store.useServer("work_memo", shown);
+    store.reapply("work_memo", vi.fn(), shown); await tick(0);
+    expect(writeMemoField).toHaveBeenCalledTimes(count);
+    expect(current("user-a", "work_memo").value).toBe("C");
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", value: "local draft" });
+    const latest = store.getSnapshot().work_memo.conflict!;
+    expect(shown.value).toBe("shown A");
+    expect(latest.value).toBe("C");
+    store.reapply("work_memo", vi.fn(), latest);
+    store.reapply("work_memo", vi.fn(), latest);
+    await tick(0);
+    expect(writeMemoField).toHaveBeenCalledTimes(count + 1);
+    expect(current("user-a", "work_memo").value).toBe("local draft");
+  });
+
+  it("keeps the local draft if the server choice is stale or its confirming read fails", async () => {
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "local draft", vi.fn());
+    remote("work_memo", "shown A"); await tick();
+    const shown = store.getSnapshot().work_memo.conflict!;
+    getMemoRow.mockRejectedValueOnce(new Error("offline"));
+    await store.useServer("work_memo", shown);
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", value: "local draft" });
+    remote("work_memo", "server B");
+    await store.useServer("work_memo", shown);
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", value: "local draft", conflict: { value: "server B" } });
+    await store.useServer("work_memo", store.getSnapshot().work_memo.conflict!);
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "idle", value: "server B" });
+  });
+
+  it.each([ ["work_memo", "meeting_memo"], ["meeting_memo", "work_memo"] ] as const)(
+    "keeps the pending %s/%s draft when refresh sees the first insert", async (first, second) => {
+      rows.delete("user-a");
+      const { store } = acquire(); await store.ready;
+      store.edit(first, "first", vi.fn()); await tick(250);
+      store.edit(second, "second", vi.fn()); await tick(250);
+      expect(current("user-a", first).value).toBe("first");
+      await store.refresh();
+      expect(store.getSnapshot()[second]).toMatchObject({ status: "saving", value: "second" });
+      await tick(249); expect(current("user-a", second).value).toBe("");
+      await tick(1); expect(current("user-a", second).value).toBe("second");
+    },
+  );
 
   it("allows independent fields including competing first inserts without overriding the winner", async () => {
     rows.delete("user-a");
@@ -237,7 +293,7 @@ describe("memo autosave lifecycle and field conflicts", () => {
     const { store } = acquire(); await store.ready;
     store.edit("work_memo", "older first", vi.fn());
     rows.set("user-a", row("user-a", "winner")); await tick();
-    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", value: "older first", serverValue: "winner" });
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", value: "older first", conflict: { value: "winner" } });
     expect(writeMemoField).toHaveBeenCalledOnce();
   });
 
@@ -281,6 +337,20 @@ describe("memo autosave lifecycle and field conflicts", () => {
     stalled.resolve(); await tick(0);
   });
 
+  it("confirms a timed-out clear even while showing the restored draft", async () => {
+    const stalled = deferred<MemoVersion | null>();
+    writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => {
+      applyWrite(...args);
+      return stalled.promise;
+    });
+    const { store } = acquire(); await store.ready;
+    store.clear("work_memo", vi.fn()); await tick(MEMO_REQUEST_TIMEOUT);
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "failed", value: "existing" });
+    await store.refresh();
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "saved", value: "" });
+    stalled.resolve(null);
+  });
+
   it("does not follow a lost-response mutation after an intervening remote edit", async () => {
     writeMemoField.mockImplementationOnce(async (...args: WriteArgs) => {
       applyWrite(...args);
@@ -289,7 +359,7 @@ describe("memo autosave lifecycle and field conflicts", () => {
     });
     const { store } = acquire(); await store.ready;
     store.edit("work_memo", "older local", vi.fn()); await tick();
-    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", serverValue: "remote latest", value: "older local" });
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", conflict: { value: "remote latest" }, value: "older local" });
     expect(writeMemoField).toHaveBeenCalledOnce();
   });
 
@@ -301,6 +371,37 @@ describe("memo autosave lifecycle and field conflicts", () => {
     expect(store.getSnapshot().work_memo).toMatchObject({ loaded: true, value: "existing" });
     store.edit("work_memo", "recovered", vi.fn()); await tick();
     expect(store.getSnapshot().work_memo.status).toBe("saved");
+  });
+
+  it("rechecks authentication when recovery arrives during a failing initial read", async () => {
+    const stale = deferred<{ data: { session: null }; error: null }>();
+    getSession.mockImplementationOnce(() => stale.promise);
+    const { store } = acquire();
+    changeUser("user-a");
+    await tick(0);
+    stale.resolve({ data: { session: null }, error: null });
+    await tick(0);
+    expect(store.getSnapshot().work_memo).toMatchObject({ loaded: true, value: "existing" });
+    store.edit("work_memo", "recovered", vi.fn()); await tick();
+    expect(current("user-a", "work_memo").value).toBe("recovered");
+  });
+
+  it("keeps an explicit conflict resolution version fixed across a timeout and first-row creation", async () => {
+    const { store } = acquire(); await store.ready;
+    store.edit("work_memo", "local draft", vi.fn());
+    rows.delete("user-a"); await tick();
+    const displayed = store.getSnapshot().work_memo.conflict!;
+    expect(displayed.id).toBeNull();
+    // The server choice was an absent row. A timed-out resolution must not
+    // silently adopt a row created after that choice, even if its field is blank.
+    const stalled = deferred<MemoVersion | null>();
+    writeMemoField.mockImplementationOnce(() => stalled.promise);
+    store.reapply("work_memo", vi.fn(), displayed);
+    await tick(MEMO_REQUEST_TIMEOUT);
+    applyWrite("user-a", "meeting_memo", "new row", current("user-a", "meeting_memo"), crypto.randomUUID(), new AbortController().signal);
+    await store.refresh();
+    expect(store.getSnapshot().work_memo).toMatchObject({ status: "conflict", value: "local draft", conflict: { id: "row-user-a", value: "" } });
+    stalled.resolve(null);
   });
 
   it("bounds pending callbacks and cancels abandoned refreshes during repeated navigation", async () => {
@@ -345,7 +446,7 @@ describe("memo autosave lifecycle and field conflicts", () => {
     remote("meeting_memo", "remote meeting"); remote("work_memo", "remote work");
     const next = acquire(); await next.store.ready;
     expect(next.store.getSnapshot().meeting_memo.value).toBe("remote meeting");
-    expect(next.store.getSnapshot().work_memo).toMatchObject({ value: "retained", status: "conflict", serverValue: "remote work" });
+    expect(next.store.getSnapshot().work_memo).toMatchObject({ value: "retained", status: "conflict", conflict: { value: "remote work" } });
     next.release(); changeUser("user-b"); expect(store.getSnapshot().work_memo.value).toBe("");
   });
 

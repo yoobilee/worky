@@ -1,7 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 
 type Patch = Record<string, string>;
-type WriteBehavior = { status: number; json: { message: string } } | { dropResponse: true } | void;
+type WriteBehavior = { status: number; json: { message: string } } | { dropResponse: true } | { delayResponse: Promise<void> } | void;
 
 // Model PostgREST conditional updates at server completion time, even if the
 // browser has since replaced its document and lost the HTTP response.
@@ -66,7 +66,20 @@ export async function mockMemoWrites(
       await route.abort("failed").catch(() => {});
       return;
     }
+    if (behavior && "delayResponse" in behavior) {
+      const response = applied ? [row()] : [];
+      await behavior.delayResponse;
+      return route.fulfill({ status: conditional ? 200 : 201, json: response }).catch(() => {});
+    }
     return route.fulfill({ status: conditional ? 200 : 201, json: applied ? [row()] : [] });
   });
-  return completed;
+  return {
+    completed,
+    remoteEdit(field: string, value: string) {
+      memos[field] = value;
+      revisions[`${field}_version`] = crypto.randomUUID();
+      mutations[`${field}_mutation`] = null;
+      version += 1;
+    },
+  };
 }
