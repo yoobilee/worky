@@ -46,6 +46,6 @@ jobs:
           E2E_TEST_EMAIL: ${{ secrets.E2E_TEST_EMAIL }}
           E2E_TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
         run: npx playwright test --config=playwright.crud.config.ts
-      - name: Migrated isolated Supabase memo CRUD and concurrency
+      - name: Migrated isolated Supabase memo SQL security, CRUD and concurrency
         if: ${{ !cancelled() }}
         run: npm run test:e2e:local-security -- --memo-ci

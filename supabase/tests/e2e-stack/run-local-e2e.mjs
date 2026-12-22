@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
 import { chromium } from '@playwright/test';
+import WebSocket from 'ws';
+import { runMemoSecurityChecks, runMemoTimestampSecurityChecks } from '../security/memo-checks.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const workdir = fileURLToPath(new URL('./', import.meta.url));
@@ -18,10 +20,11 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 let started = false;
 const args = process.argv.slice(2);
 const memoCI = args[0] === '--memo-ci';
+const securityOnly = args[0] === '--memo-security';
 const memoOnly = args[0] === '--memo' || memoCI;
 const memoGrep = args[0] === '--memo' && args.length === 3 && args[1] === '--grep' ? args[2] : undefined;
-if (args.length && (!memoOnly || (args.length !== 1 && !memoGrep))) {
-  throw new Error('Use --memo-ci, --memo or --memo --grep <pattern> for a targeted local browser run.');
+if (args.length && (!(memoOnly || securityOnly) || (args.length !== 1 && !memoGrep))) {
+  throw new Error('Use --memo-ci, --memo-security, --memo or --memo --grep <pattern>.');
 }
 const tempRoot = realpathSync(tmpdir());
 let memoOutput;
@@ -84,8 +87,8 @@ async function requireFreePort(port) {
   await new Promise(resolve => server.close(resolve));
 }
 try {
-  if (!existsSync(chromium.executablePath())) throw new Error('Chromium is not installed; installation needs approval');
-  for (const port of [3000,55321,55322]) await requireFreePort(port);
+  if (!securityOnly && !existsSync(chromium.executablePath())) throw new Error('Chromium is not installed');
+  for (const port of securityOnly ? [55321,55322] : [3000,55321,55322]) await requireFreePort(port);
   const containers = checked(await command('docker',['ps','-a','--format','{{.Names}}']), 'Docker check');
   const volumes = checked(await command('docker',['volume','ls','--format','{{.Name}}']), 'volume check');
   if ([containers,volumes].some(text => text.split(/\r?\n/).some(name => name.endsWith(`_${project}`)))) {
@@ -100,8 +103,10 @@ try {
   if (status.API_URL !== apiUrl || !status.ANON_KEY || !status.SERVICE_ROLE_KEY) {
     throw new Error('Unexpected local API address or missing local credentials');
   }
+  // Supabase initializes Realtime even for admin Auth calls. Supply the
+  // documented transport for the pinned SDK on Node 20 in this runner only.
   const admin = createClient(apiUrl, status.SERVICE_ROLE_KEY,
-    { auth: { persistSession: false, autoRefreshToken: false } });
+    { auth: { persistSession: false, autoRefreshToken: false }, realtime: { transport: WebSocket } });
   let migrationCount = 0;
   for (const file of readdirSync(new URL('../../migrations/', import.meta.url)).filter(x=>x.endsWith('.sql')).sort()) {
     sql(`BEGIN; ${read(`../../migrations/${file}`)} COMMIT;`, `migration ${file}`);
@@ -116,67 +121,77 @@ try {
   if (!match) throw new Error('Demo login contract changed; update local fixture');
   const email = `local-calendar-${randomUUID()}@example.test`;
   const password = randomUUID();
+  const actors = [];
   for (const [accountEmail,accountPassword] of [[match[1],match[2]],[email,password]]) {
     const result = await admin.auth.admin.createUser({ email: accountEmail,
       password: accountPassword, email_confirm: true });
     if (result.error || !result.data.user) throw new Error('Local synthetic Auth account creation failed');
+    actors.push(result.data.user.id);
     const { error } = await admin.from('user_settings').insert({ user_id: result.data.user.id });
     if (error) throw new Error('Local account settings seed failed');
   }
   console.log('Two local Auth accounts and minimal settings created; no production rows imported.');
-  const env = { ...process.env };
-  // Override every dotenv name before Next loads .env.local, without logging or
-  // passing any of its values to child processes. Real integrations are mocked.
-  for (const file of readdirSync(root).filter(name => /^\.env(?:\.|$)/.test(name))) {
-    for (const line of readFileSync(`${root}/${file}`,'utf8').split(/\r?\n/)) {
-      const key = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/)?.[1];
-      if (key) env[key] = '';
+  if (memoOnly || securityOnly) {
+    const checks = { run: sql, pass: label => console.log(`PASS memo SQL: ${label}`), actorA: actors[0], actorB: actors[1] };
+    runMemoTimestampSecurityChecks(checks);
+    runMemoSecurityChecks(checks);
+    console.log('All isolated memo SQL security checks passed.');
+  }
+  if (!securityOnly) {
+    const env = { ...process.env };
+    // Override every dotenv name before Next loads .env.local, without logging or
+    // passing any of its values to child processes. Real integrations are mocked.
+    for (const file of readdirSync(root).filter(name => /^\.env(?:\.|$)/.test(name))) {
+      for (const line of readFileSync(`${root}/${file}`,'utf8').split(/\r?\n/)) {
+        const key = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/)?.[1];
+        if (key) env[key] = '';
+      }
     }
-  }
-  Object.assign(env, {
-    NEXT_PUBLIC_SUPABASE_URL: apiUrl, NEXT_PUBLIC_SUPABASE_ANON_KEY: status.ANON_KEY,
-    SUPABASE_SERVICE_ROLE_KEY: '', E2E_TEST_EMAIL: email, E2E_TEST_PASSWORD: password,
-    WORKY_LOCAL_SECURITY_E2E: '1', NEXT_TELEMETRY_DISABLED: '1',
-  });
-  const testArgs = ['test', '--config=playwright.local-security.config.ts'];
-  if (memoOnly) {
-    memoOutput = mkdtempSync(join(tempRoot, 'worky-memo-e2e-'));
-    testArgs.push('tests/e2e/memo-crud.spec.ts', '--output', memoOutput);
-    if (!memoCI) {
-      env.WORKY_LOCAL_MEMO_E2E = '1';
-      testArgs.push('tests/e2e/workspace-ui.spec.ts', '--grep', memoGrep ?? 'memo-crud|메모|초기화|재로그인|로그아웃|다른 탭의 저장 실패');
+    Object.assign(env, {
+      NEXT_PUBLIC_SUPABASE_URL: apiUrl, NEXT_PUBLIC_SUPABASE_ANON_KEY: status.ANON_KEY,
+      SUPABASE_SERVICE_ROLE_KEY: '', E2E_TEST_EMAIL: email, E2E_TEST_PASSWORD: password,
+      WORKY_LOCAL_SECURITY_E2E: '1', NEXT_TELEMETRY_DISABLED: '1',
+    });
+    const testArgs = ['test', '--config=playwright.local-security.config.ts'];
+    if (memoOnly) {
+      memoOutput = mkdtempSync(join(tempRoot, 'worky-memo-e2e-'));
+      testArgs.push('tests/e2e/memo-crud.spec.ts', '--output', memoOutput);
+      if (!memoCI) {
+        env.WORKY_LOCAL_MEMO_E2E = '1';
+        testArgs.push('tests/e2e/workspace-ui.spec.ts', 'tests/e2e/guest-smoke.spec.ts', '--grep', memoGrep ?? 'memo-crud|메모|초기화|재로그인|로그아웃|다른 탭의 저장 실패|게스트가 대시보드');
+      }
     }
+    console.log(memoOnly ? 'Running memo CRUD against the isolated local API.' : 'Running guest smoke and CRUD scenarios against the local API.');
+    const result = await command(process.execPath, ['node_modules/@playwright/test/cli.js',
+      ...testArgs], { env });
+    if (memoOnly) verifyMemoOutput(result, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
+    // Only forward controlled reporter lines; never raw application/Playwright logs.
+    for (const line of result.stdout.split(/\r?\n/)) {
+      if (/^(PASSED|FAILED|TIMEDOUT|SKIPPED|INTERRUPTED) [a-z-]+\.spec\.ts:\d+$/.test(line) ||
+          /^(Browser suite:|Failure category:|Failure HTTP:|Failure source:|Runner error)/.test(line)) console.log(line);
+    }
+    checked(result, 'local browser E2E');
+    if (memoOnly && (/^SKIPPED /m.test(result.stdout) || !/^PASSED memo-crud\.spec\.ts:/m.test(result.stdout) && !memoGrep)) {
+      throw new Error('Isolated memo suite must execute its tests without skips.');
+    }
+    if (memoOnly && !memoCI && !memoGrep) {
+      // Exercise all non-memo shared CRUD tests against the same local fixture.
+      // Never forward the unrestricted ordinary reporter output.
+      const ordinaryArgs = ['node_modules/@playwright/test/cli.js', 'test', '--config=playwright.crud.config.ts',
+        '--workers=1', '--output', join(memoOutput, 'ordinary-crud')];
+      const ordinary = await command(process.execPath, ordinaryArgs, { env: { ...env, CI: '1' } });
+      verifyMemoOutput(ordinary, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
+      const summary = ordinary.stdout.replace(/\x1b\[[0-9;]*m/g, '').match(/\b\d+ (?:passed|failed|skipped|flaky)\b/g) ?? [];
+      console.log(`Ordinary CRUD suite: ${summary.join(', ') || 'no summary'} (exit ${ordinary.status}).`);
+      checked(ordinary, 'ordinary CRUD E2E against isolated API');
+    }
+    const counts = sql(
+      "SELECT (SELECT count(*) FROM public.calendar_events) || ',' || (SELECT count(*) FROM public.clients);",
+      'local cleanup verification',
+    );
+    if (counts !== '0,0') throw new Error('CRUD tests left synthetic rows behind');
+    console.log('PASS local CRUD cleanup: 0 calendar and client rows remain.');
   }
-  console.log(memoOnly ? 'Running memo CRUD against the isolated local API.' : 'Running guest smoke and CRUD scenarios against the local API.');
-  const result = await command(process.execPath, ['node_modules/@playwright/test/cli.js',
-    ...testArgs], { env });
-  if (memoOnly) verifyMemoOutput(result, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
-  // Only forward controlled reporter lines; never raw application/Playwright logs.
-  for (const line of result.stdout.split(/\r?\n/)) {
-    if (/^(PASSED|FAILED|TIMEDOUT|SKIPPED|INTERRUPTED) [a-z-]+\.spec\.ts:\d+$/.test(line) ||
-        /^(Browser suite:|Failure category:|Failure HTTP:|Failure source:|Runner error)/.test(line)) console.log(line);
-  }
-  checked(result, 'local browser E2E');
-  if (memoOnly && (/^SKIPPED /m.test(result.stdout) || !/^PASSED memo-crud\.spec\.ts:/m.test(result.stdout) && !memoGrep)) {
-    throw new Error('Isolated memo suite must execute its tests without skips.');
-  }
-  if (memoOnly && !memoCI && !memoGrep) {
-    // Exercise all non-memo shared CRUD tests against the same local fixture.
-    // Never forward the unrestricted ordinary reporter output.
-    const ordinaryArgs = ['node_modules/@playwright/test/cli.js', 'test', '--config=playwright.crud.config.ts',
-      '--workers=1', '--output', join(memoOutput, 'ordinary-crud')];
-    const ordinary = await command(process.execPath, ordinaryArgs, { env: { ...env, CI: '1' } });
-    verifyMemoOutput(ordinary, memoOutput, [status.ANON_KEY, status.SERVICE_ROLE_KEY, password]);
-    const summary = ordinary.stdout.replace(/\x1b\[[0-9;]*m/g, '').match(/\b\d+ (?:passed|failed|skipped|flaky)\b/g) ?? [];
-    console.log(`Ordinary CRUD suite: ${summary.join(', ') || 'no summary'} (exit ${ordinary.status}).`);
-    checked(ordinary, 'ordinary CRUD E2E against isolated API');
-  }
-  const counts = sql(
-    "SELECT (SELECT count(*) FROM public.calendar_events) || ',' || (SELECT count(*) FROM public.clients);",
-    'local cleanup verification',
-  );
-  if (counts !== '0,0') throw new Error('CRUD tests left synthetic rows behind');
-  console.log('PASS local CRUD cleanup: 0 calendar and client rows remain.');
 } finally {
   try {
     if (started) {

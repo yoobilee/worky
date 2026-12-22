@@ -618,7 +618,7 @@ test("다른 탭의 저장 실패가 현재 탭의 저장 완료와 다음 저�
   try {
     await page.goto("/todo");
     const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
-    const workTab = page.getByRole("button", { name: "업무 메모", exact: true });
+    const workTab = page.getByRole("button", { name: /^업무 메모/ });
     const meetingTab = page.getByRole("button", { name: "회의 메모", exact: true });
     const saving = page.getByText("저장 중...", { exact: true });
     const saved = page.getByText("방금 저장됨 ✓", { exact: true });
@@ -635,6 +635,7 @@ test("다른 탭의 저장 실패가 현재 탭의 저장 완료와 다음 저�
     await expect(saved).toBeVisible();
     releaseFailure();
     await expect(page.getByText("메모 저장에 실패했습니다.", { exact: true })).toBeVisible();
+    await expect(workTab).toHaveAccessibleName(/업무 메모.*저장 실패/);
     await expect(saved).toBeVisible();
     await workTab.click({ force: true });
     await expect(saved).toHaveCount(0);
@@ -1043,6 +1044,162 @@ async function notifyMemoAuth(page: Page, staleRead = false) {
     });
   }, staleRead);
 }
+
+test("메모 일반 입력의 이전 렌더가 연속 재조회 결과를 덮지 않는다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "A", meeting_memo: "회의", personal_memo: "개인" };
+  const writes: Record<string, string>[] = [];
+  const mock = await mockMemoWrites(page, memos, writes);
+  await page.goto("/todo");
+  const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  await expect(memo).toHaveValue("A");
+  await memo.evaluate(editor => {
+    const key = Object.keys(editor).find(key => key.startsWith("__reactProps$"));
+    const props = key && (editor as unknown as Record<string, { onChange: (event: { target: { value: string } }) => void }>)[key];
+    if (!props) throw new Error("React input handler missing");
+    (window as Window & { previousMemoInput?: () => void }).previousMemoInput = () => props.onChange({ target: { value: "A에서 작성" } });
+  });
+  for (const value of ["B", "C"]) {
+    mock.remoteEdit("work_memo", value);
+    await notifyMemoAuth(page);
+    await expect(memo).toHaveValue(value);
+  }
+  await page.evaluate(() => (window as Window & { previousMemoInput?: () => void }).previousMemoInput!());
+  await expect(memo).toHaveValue("A에서 작성");
+  await expect(page.getByText("C", { exact: true })).toBeVisible({ timeout: 3000 });
+  expect(memos.work_memo).toBe("C");
+  expect(writes).toEqual([]);
+  await page.getByRole("button", { name: "회의 메모", exact: true }).click();
+  await memo.fill("회의 독립 저장");
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("C");
+  await page.locator('nav a[href="/"]').first().click();
+  await page.locator('nav a[href="/todo"]').first().click();
+  await page.getByRole("button", { name: /^업무 메모/ }).click();
+  await expect(memo).toHaveValue("A에서 작성");
+  await page.getByRole("button", { name: "내 입력으로 다시 저장" }).click();
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("A에서 작성");
+
+  // Observe publication of the immutable field snapshot and dispatch a real
+  // input event in the microtask before React can commit the new value.
+  await memo.evaluate(editor => {
+    const freeze = Object.freeze;
+    Object.freeze = ((candidate: unknown) => {
+      const result = freeze(candidate);
+      const snapshot = candidate as { work_memo?: { base?: { value: string }; value: string } } | null;
+      if (snapshot?.work_memo?.base?.value === "D" && snapshot.work_memo.value === "D") {
+        Object.freeze = freeze;
+        queueMicrotask(() => {
+          const textarea = editor as HTMLTextAreaElement;
+          (window as Window & { memoBeforeCommit?: boolean }).memoBeforeCommit = textarea.value === "A에서 작성";
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "렌더 전 실제 입력");
+          textarea.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+        });
+      }
+      return result;
+    }) as typeof Object.freeze;
+  });
+  mock.remoteEdit("work_memo", "D");
+  await notifyMemoAuth(page);
+  await expect.poll(() => page.evaluate(() => (window as Window & { memoBeforeCommit?: boolean }).memoBeforeCommit)).toBe(true);
+  await expect(memo).toHaveValue("렌더 전 실제 입력");
+  await expect(page.getByText("D", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("D");
+});
+
+test("메모 최초 인증 조회 실패를 페이지 이동 없이 다시 연결한다", async ({ page }) => {
+  await workspace(page);
+  const memos = { work_memo: "기존 업무", meeting_memo: "회의", personal_memo: "개인" };
+  const writes: Record<string, string>[] = [];
+  let failDraft = false;
+  await mockMemoWrites(page, memos, writes, patch => {
+    if (failDraft && patch.work_memo === "미저장 입력") return { status: 403, json: { message: "forced failure" } };
+  });
+  let unavailable = true;
+  let attempts = 0;
+  await page.route("**/auth/v1/user", async route => {
+    if (!unavailable) return route.fallback();
+    attempts++;
+    await route.fulfill({ status: 503, json: { message: "temporary auth failure" } });
+  });
+  await page.locator('nav a[href="/todo"]').first().click();
+  const memo = page.getByPlaceholder("자유롭게 메모를 입력하세요...");
+  await expect(memo).toBeDisabled({ timeout: 15000 });
+  await expect(page.getByText("저장 실패", { exact: true })).toBeVisible({ timeout: 15000 });
+  expect(attempts).toBeGreaterThan(0);
+  expect(writes).toEqual([]);
+  unavailable = false;
+  await page.getByRole("button", { name: "다시 연결", exact: true }).click();
+  await expect(memo).toBeEnabled();
+  await expect(memo).toHaveValue("기존 업무");
+  await memo.fill("인증 복구 저장");
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("인증 복구 저장");
+
+  failDraft = true;
+  await memo.fill("미저장 입력");
+  await expect(page.getByText("저장 실패", { exact: true })).toBeVisible();
+  await page.locator('nav a[href="/"]').first().click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(memo).toHaveCount(0);
+  unavailable = true;
+  await page.locator('nav a[href="/todo"]').first().click();
+  await expect(page.getByRole("button", { name: "다시 연결", exact: true })).toBeVisible({ timeout: 15000 });
+  await expect(memo).toBeDisabled();
+  unavailable = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(memo).toBeEnabled();
+  await expect(memo).toHaveValue("미저장 입력");
+  await expect(page.getByText("저장 실패", { exact: true })).toBeVisible();
+  failDraft = false;
+  await page.getByRole("button", { name: "다시 저장", exact: true }).click();
+  await expect(page.getByText("방금 저장됨 ✓", { exact: true })).toBeVisible();
+  expect(memos.work_memo).toBe("미저장 입력");
+});
+
+test("비활성 메모 탭의 복수 저장 실패가 페이지 재진입 후에도 표시되고 재시도된다", async ({ page }) => {
+  const { settings } = await workspace(page);
+  settings.language = "en";
+  const memos = { work_memo: "work", meeting_memo: "meeting", personal_memo: "personal" };
+  let failing = true;
+  await mockMemoWrites(page, memos, [], patch => {
+    if (failing && (patch.work_memo || patch.meeting_memo)) return { status: 403, json: { message: "forced failure" } };
+  });
+  await page.goto("/todo");
+  const memo = page.getByPlaceholder("Write freely...");
+  await expect(memo).toHaveValue("work");
+  await memo.fill("work draft");
+  await page.getByRole("button", { name: "Meeting Memo", exact: true }).click();
+  await memo.fill("meeting draft");
+  await page.getByRole("button", { name: "Personal Memo", exact: true }).click();
+  const workFailed = page.getByRole("button", { name: /Work Memo.*Save failed/ });
+  const meetingFailed = page.getByRole("button", { name: /Meeting Memo.*Save failed/ });
+  await expect(workFailed).toBeVisible({ timeout: 5000 });
+  await expect(meetingFailed).toBeVisible();
+  await expect(page.getByText("Failed to save memo.", { exact: true })).toHaveCount(0, { timeout: 7000 });
+  await expect(workFailed).toBeVisible();
+  await expect(meetingFailed).toBeVisible();
+  await page.locator('nav a[href="/"]').first().click();
+  await page.locator('nav a[href="/todo"]').first().click();
+  await page.getByRole("button", { name: "Personal Memo", exact: true }).click();
+  await expect(workFailed).toBeVisible();
+  await expect(meetingFailed).toBeVisible();
+  failing = false;
+  await workFailed.focus();
+  await page.keyboard.press("Enter");
+  await expect(memo).toHaveValue("work draft");
+  await page.getByRole("button", { name: "Retry save", exact: true }).click();
+  await expect(page.getByText("Saved ✓", { exact: true })).toBeVisible();
+  await meetingFailed.click();
+  await expect(memo).toHaveValue("meeting draft");
+  await page.getByRole("button", { name: "Retry save", exact: true }).click();
+  await expect(page.getByText("Saved ✓", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Personal Memo", exact: true }).click();
+  await expect(workFailed).toHaveCount(0);
+  await expect(meetingFailed).toHaveCount(0);
+  expect(memos).toMatchObject({ work_memo: "work draft", meeting_memo: "meeting draft" });
+});
 
 test("비활성 메모 탭 충돌을 유지하고 이전 화면의 해결 선택으로 최신 서버 값을 덮지 않는다", async ({ page }) => {
   await workspace(page);

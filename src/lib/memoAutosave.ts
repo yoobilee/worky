@@ -4,14 +4,16 @@ import { createClient } from "@/lib/supabase/client";
 export type { MemoField } from "./db/memos";
 type SaveStatus = "idle" | "saving" | "saved" | "failed" | "conflict";
 export type MemoConflict = Readonly<MemoVersion>;
-type MemoState = { value: string; status: SaveStatus; loaded: boolean; conflict?: MemoConflict };
-export type MemoSnapshot = Record<MemoField, MemoState>;
+export type MemoState = Readonly<{
+  value: string; status: SaveStatus; loaded: boolean; conflict?: MemoConflict;
+  base?: Readonly<MemoVersion>; lineage?: symbol;
+}>;
+export type MemoSnapshot = Readonly<Record<MemoField, MemoState>>;
 
-export const EMPTY_MEMOS: MemoSnapshot = {
-  work_memo: { value: "", status: "idle", loaded: false },
-  meeting_memo: { value: "", status: "idle", loaded: false },
-  personal_memo: { value: "", status: "idle", loaded: false },
-};
+const EMPTY_MEMO: MemoState = Object.freeze({ value: "", status: "idle", loaded: false });
+export const EMPTY_MEMOS: MemoSnapshot = Object.freeze({
+  work_memo: EMPTY_MEMO, meeting_memo: EMPTY_MEMO, personal_memo: EMPTY_MEMO,
+});
 
 export const MEMO_REQUEST_TIMEOUT = 10_000;
 type Timer = ReturnType<typeof setTimeout>;
@@ -19,6 +21,7 @@ type Attempt = { value: string; mutation: string; restore?: string; onFailure: (
 type UncertainWrite = Pick<Attempt, "value" | "mutation">;
 type Slot = {
   base?: MemoVersion;
+  lineage?: symbol;
   pending?: Attempt;
   active?: { attempt: Attempt; controller: AbortController };
   uncertain?: UncertainWrite;
@@ -214,6 +217,10 @@ class MemoAutosave {
           return;
         }
         if (slot.base && sameVersion(slot.base, latest) && state.loaded) return;
+        // Only an untouched field in a newly created row can inherit the
+        // previous lineage from a read. All other server changes require a
+        // new rendered snapshot before an edit may follow them.
+        if (!slot.base || !untouchedNewRow(slot.base, latest)) slot.lineage = Symbol();
         slot.base = latest;
         this.setField(field, { value: latest.value, loaded: true, status: "idle" });
       });
@@ -238,51 +245,70 @@ class MemoAutosave {
     return this.ready;
   }
 
-  edit(field: MemoField, value: string, onFailure: () => void) {
+  edit(field: MemoField, value: string, onFailure: () => void, displayed: MemoState) {
     const slot = this.slots[field];
-    if (this.disposed || !slot.base) return;
+    if (this.disposed || !slot.base || !displayed.base) return;
     if (slot.conflict) {
+      slot.generation += 1;
       this.setField(field, { ...this.snapshot[field], value });
       return;
     }
+    if (!this.acceptDisplayed(field, displayed, value)) return;
     this.schedule(field, value, onFailure, 500);
   }
 
-  clear(field: MemoField, onFailure: () => void) {
+  clear(field: MemoField, onFailure: () => void, displayed: MemoState) {
     const slot = this.slots[field];
     if (this.disposed || !slot.base || slot.conflict || (slot.pending ?? slot.active?.attempt)?.restore !== undefined) return;
-    this.schedule(field, "", onFailure, 0, this.snapshot[field].value);
+    if (!this.acceptDisplayed(field, displayed, displayed.value)) return;
+    this.schedule(field, "", onFailure, 0, displayed.value);
   }
 
-  retry(field: MemoField, onFailure: () => void) {
+  retry(field: MemoField, onFailure: () => void, displayed: MemoState) {
     if (!this.slots[field].base) { void this.refresh(); return; }
-    this.edit(field, this.snapshot[field].value, onFailure);
+    // A retry may be overtaken by a newer draft, conflict or confirmation.
+    if (displayed.status !== "failed" || this.snapshot[field] !== displayed) return;
+    this.edit(field, displayed.value, onFailure, displayed);
   }
 
-  reapply(field: MemoField, onFailure: () => void, displayed: MemoConflict) {
+  private acceptDisplayed(field: MemoField, displayed: MemoState, value: string) {
     const slot = this.slots[field];
-    if (this.disposed || !slot.conflict || !sameConflict(slot.conflict, displayed)) return false;
-    slot.base = displayed;
+    if (!displayed.base || !slot.base) return false;
+    // A lineage advances only through this coordinator's confirmed writes
+    // and through first inserts which demonstrably left this field untouched.
+    // A server refresh may publish before React commits its next render.
+    if (displayed.lineage === slot.lineage) return true;
+    this.markConflict(field, slot.base, value);
+    return false;
+  }
+
+  reapply(field: MemoField, onFailure: () => void, displayed: MemoState) {
+    const slot = this.slots[field];
+    if (this.disposed || slot.active || !displayed.conflict || this.snapshot[field] !== displayed) return false;
+    slot.base = displayed.conflict;
+    slot.lineage = Symbol();
     slot.conflict = undefined;
     slot.uncertain = undefined;
     slot.strictBase = true;
-    this.schedule(field, this.snapshot[field].value, onFailure, 0);
+    this.schedule(field, displayed.value, onFailure, 0);
     return true;
   }
 
-  async useServer(field: MemoField, displayed: MemoConflict) {
+  async useServer(field: MemoField, displayed: MemoState) {
     const slot = this.slots[field];
-    if (this.disposed || !slot.conflict || !sameConflict(slot.conflict, displayed)) return;
-    const draft = this.snapshot[field].value;
+    const choice = displayed.conflict;
+    if (this.disposed || slot.active || !choice || this.snapshot[field] !== displayed) return;
+    const draft = displayed.value;
     const generation = slot.generation;
     // Discard the draft only after confirming the server choice still refers
     // to the displayed version; a failed read or new conflict keeps it intact.
     if (this.refreshController) await this.ready;
-    if (this.disposed || !slot.conflict || !sameConflict(slot.conflict, displayed)) return;
+    if (this.disposed || !slot.conflict || !sameConflict(slot.conflict, choice)) return;
     if (!await this.refresh() || this.disposed || !slot.conflict ||
-      !sameConflict(slot.conflict, displayed) || slot.generation !== generation || this.snapshot[field].value !== draft) return;
+      !sameConflict(slot.conflict, choice) || slot.generation !== generation || this.snapshot[field].value !== draft) return;
     slot.generation += 1;
-    slot.base = displayed;
+    slot.base = choice;
+    slot.lineage = Symbol();
     slot.conflict = undefined;
     slot.uncertain = undefined;
     slot.strictBase = false;
@@ -322,13 +348,14 @@ class MemoAutosave {
     void bounded(controller, signal => saveField(userId, field, base, mutation, uncertain, strictBase, signal)).then(result => {
       if (this.disposed) return;
       if (result.kind === "conflict") {
-        const value = slot.pending?.restore ?? slot.pending?.value ?? attempt.restore ?? attempt.value;
+        const value = slot.conflict ? this.snapshot[field].value : slot.pending?.restore ?? slot.pending?.value ?? attempt.restore ?? attempt.value;
         this.markConflict(field, result.version, value);
       } else {
         slot.base = result.version;
         slot.uncertain = undefined;
         slot.strictBase = false;
-        if (!slot.pending) this.markSaved(field, result.version);
+        if (slot.conflict) this.markConflict(field, result.version, this.snapshot[field].value);
+        else if (!slot.pending) this.markSaved(field, result.version);
       }
     }).catch(error => {
       if (this.disposed) return;
@@ -336,7 +363,7 @@ class MemoAutosave {
       // Aborting a client request does not roll back a server write. Remember
       // its UUID so a subsequent conditional attempt can recognize it.
       slot.uncertain = mutation;
-      if (!slot.pending) {
+      if (!slot.pending && !slot.conflict) {
         this.setField(field, { value: attempt.restore ?? attempt.value, loaded: true, status: "failed" });
         attempt.onFailure();
       }
@@ -350,6 +377,7 @@ class MemoAutosave {
 
   private markConflict(field: MemoField, latest: MemoVersion, value: string) {
     const slot = this.slots[field];
+    slot.generation += 1;
     this.cancelPending(slot);
     clearTimeout(slot.savedTimer);
     slot.strictBase = false;
@@ -370,7 +398,10 @@ class MemoAutosave {
   private publish() { for (const listener of this.listeners) listener(this.snapshot, this.disposed); }
 
   private setField(field: MemoField, state: MemoState) {
-    this.snapshot = { ...this.snapshot, [field]: state };
+    const { base, lineage } = this.slots[field];
+    this.snapshot = Object.freeze({ ...this.snapshot, [field]: Object.freeze({
+      ...state, base: base && Object.freeze({ ...base }), lineage,
+    }) });
     this.publish();
   }
 
