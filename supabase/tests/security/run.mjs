@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
+import { runMemoSecurityChecks, runMemoTimestampSecurityChecks } from './memo-checks.mjs';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const image = 'public.ecr.aws/supabase/postgres:17.6.1.165';
@@ -51,6 +52,8 @@ const restore = read('../../migrations/20260906000000_restore_missing_public_tab
 const reconcile = read('../../migrations/20260906007500_restore_remaining_public_schema.sql');
 const harden = read('../../migrations/20260906010000_public_api_least_privileges.sql');
 const deleteEmptyTodo = read('../../migrations/20260908000000_delete_empty_todo_function.sql');
+const memoVersionMigration = read('../../migrations/20261221000000_memo_monotonic_updated_at.sql');
+const memoFieldMigration = read('../../migrations/20261221010000_memo_field_versions.sql');
 const schemaQuery = read('./schema-snapshot.sql');
 const expectedSchema = JSON.parse(read('./production-schema.json'));
 
@@ -199,6 +202,14 @@ try {
   }
   assertSQL(expressions.join(' AND '), '240 effective anon/authenticated table privileges match');
   assertSQL("NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' AND NOT c.relrowsecurity)", 'all fixture public tables have RLS');
+  run(`BEGIN; ${memoVersionMigration} COMMIT;`, 'apply memo version trigger');
+  run(`BEGIN; ${memoVersionMigration} COMMIT;`, 'repeat memo version trigger');
+  pass('memo version migration applies and reruns');
+  runMemoTimestampSecurityChecks({ run, pass, actorA, actorB });
+  run(`BEGIN; ${memoFieldMigration} COMMIT;`, 'apply memo field versions');
+  run(`BEGIN; ${memoFieldMigration} COMMIT;`, 'repeat memo field versions');
+  pass('memo field migration applies and reruns');
+  runMemoSecurityChecks({ run, pass, actorA, actorB });
   assertSQL(`(SELECT count(*) FROM public.members)=1 AND (SELECT count(*) FROM public.seating_desks)=1`, 'authenticated cannot read other owner rows', asA);
   run(`BEGIN; ${asA} INSERT INTO public.seating_desks(user_id,member_id) VALUES ('${actorA}','${memberA}'), ('${actorA}',NULL); UPDATE public.seating_desks SET x=10,member_id=NULL WHERE id='${deskA}'; UPDATE public.seating_desks SET member_id='${memberA}' WHERE id='${deskA}'; ROLLBACK;`, 'valid desk CRUD');
   pass('same-owner and NULL member INSERT/UPDATE allowed');

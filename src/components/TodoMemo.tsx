@@ -6,8 +6,9 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import ConfirmModal from "./ConfirmModal";
 import { IconTrash, IconChevronLeft, IconChevronRight } from "@tabler/icons-react";
 import { createClient } from "@/lib/supabase/client";
+import { isAuthSessionMissingError } from "@supabase/supabase-js";
 import { getTodos, upsertTodos, getPastTodoRows, updateTodoInRow, getRowsByOriginalId, deleteTodoFromRow } from "@/lib/db/todos";
-import { getMemos, upsertMemos } from "@/lib/db/memos";
+import { EMPTY_MEMOS, getMemoAutosave, type MemoState, type MemoField, type MemoSnapshot } from "@/lib/memoAutosave";
 import { useToast } from "@/contexts/ToastContext";
 import { useLocale } from "@/lib/i18n/LocaleContext";
 import { tFormat } from "@/lib/i18n/translations";
@@ -24,7 +25,6 @@ interface Todo {
 }
 
 type MemoTab = "업무" | "회의" | "개인";
-type SaveStatus = "idle" | "saving" | "saved";
 
 const MEMO_TABS: { id: MemoTab; labelKey: TranslationKey }[] = [
   { id: "업무", labelKey: "todo_tab_memo_work" },
@@ -32,11 +32,15 @@ const MEMO_TABS: { id: MemoTab; labelKey: TranslationKey }[] = [
   { id: "개인", labelKey: "todo_tab_memo_personal" },
 ];
 
-const MEMO_DB_KEYS: Record<MemoTab, "work_memo" | "meeting_memo" | "personal_memo"> = {
+const MEMO_DB_KEYS: Record<MemoTab, MemoField> = {
   업무: "work_memo",
   회의: "meeting_memo",
   개인: "personal_memo",
 };
+
+function memoToastScope(userId: string, field: MemoField) {
+  return `memo:${userId}:${field}`;
+}
 
 const LEFT_RATIO_KEY = "todoMemoLeftRatio";
 const MIN_RATIO = 0.4;
@@ -113,6 +117,67 @@ async function doCarryoverAsync(
 }
 
 export default function TodoMemo() {
+  const [auth, setAuth] = useState<{ userId: string | null | undefined; version: number; revision: number; failed: boolean }>({ userId: undefined, version: 0, revision: 0, failed: false });
+  const retryAuthRef = useRef<() => void>(() => {});
+  const { dismissScope } = useToast();
+
+  useEffect(() => {
+    const supabase = createClient();
+    let active = true;
+    let authVersion = 0;
+    let previousUser: string | null | undefined;
+    let checking = false;
+    let failed = false;
+    const updateUser = (uid: string | null) => {
+      if (previousUser && previousUser !== uid) {
+        for (const field of Object.values(MEMO_DB_KEYS)) dismissScope(memoToastScope(previousUser, field));
+      }
+      previousUser = uid;
+      failed = false;
+      setAuth(previous => ({ userId: uid, version: previous.version + (previous.userId === uid ? 0 : 1), revision: previous.revision + 1, failed: false }));
+    };
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active || event === "INITIAL_SESSION" || (event !== "SIGNED_OUT" && !session)) return;
+      authVersion += 1;
+      updateUser(session?.user.id ?? null);
+    });
+    const checkUser = async () => {
+      if (!active || checking) return;
+      checking = true;
+      const version = authVersion;
+      try {
+        const { data, error } = await supabase.auth.getUser();
+        if (!active || version !== authVersion) return;
+        if (!error || isAuthSessionMissingError(error)) updateUser(data.user?.id ?? null);
+        else throw error;
+      } catch {
+        if (active && version === authVersion) {
+          failed = true;
+          setAuth(previous => ({ ...previous, failed: true }));
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    const reconnectOnline = () => { if (failed) void checkUser(); };
+    retryAuthRef.current = reconnectOnline;
+    window.addEventListener("online", reconnectOnline);
+    void checkUser();
+    return () => {
+      active = false;
+      window.removeEventListener("online", reconnectOnline);
+      subscription.unsubscribe();
+    };
+  }, [dismissScope]);
+
+  // Reset account-specific component state when authentication changes.
+  return <TodoMemoContent key={auth.version} userId={auth.userId} authRevision={auth.revision}
+    authFailed={auth.failed} retryAuth={() => retryAuthRef.current()} />;
+}
+
+function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
+  userId: string | null | undefined; authRevision: number; authFailed: boolean; retryAuth: () => void;
+}) {
   const unusedTestVariable = "이건 안 쓰이는 변수예요";
   try {
     JSON.parse("invalid json for test");
@@ -126,11 +191,14 @@ export default function TodoMemo() {
   const [todos,        setTodos]        = useState<Todo[]>([]);
   const [input,        setInput]        = useState("");
   const [memoTab,        setMemoTab]        = useState<MemoTab>("업무");
-  const [confirmAction,  setConfirmAction]  = useState<"memo" | "completed" | null>(null);
-  const [memos,        setMemos]        = useState<Record<MemoTab, string>>({ 업무: "", 회의: "", 개인: "" });
-  const [saveStatus,   setSaveStatus]   = useState<SaveStatus>("idle");
+  const [confirmAction,  setConfirmAction]  = useState<"completed" | { field: MemoField; displayed: MemoState } | null>(null);
+  const [memoSnapshot, setMemoSnapshot] = useState(EMPTY_MEMOS);
+  const [memoConnection, setMemoConnection] = useState(0);
+  const memoField = MEMO_DB_KEYS[memoTab];
+  const displayedMemo = memoSnapshot[memoField];
+  const { value: memoValue, status, loaded: memoLoaded, conflict } = displayedMemo;
+  const saveStatus = authFailed ? "failed" : status;
   const [hydrated,     setHydrated]     = useState(false);
-  const [userId,       setUserId]       = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(todayKey);
 
   // 커스텀 날짜 피커
@@ -144,9 +212,9 @@ export default function TodoMemo() {
   const [isLargeScreen, setIsLargeScreen] = useState(false);
 
   const inputRef        = useRef<HTMLInputElement>(null);
-  const debounceRef     = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const savedTimerRef   = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const memoSaveAttemptRef = useRef(0);
+  const memoStoreRef    = useRef<ReturnType<typeof getMemoAutosave> | null>(null);
+  const lastReconnect   = useRef<number | null>(null);
+  const authRevisionRef = useRef(authRevision);
   const pickerRef       = useRef<HTMLDivElement>(null);
   const selectedDateRef = useRef<string>(selectedDate);
   const containerRef    = useRef<HTMLDivElement>(null);
@@ -215,28 +283,71 @@ export default function TodoMemo() {
     return () => document.removeEventListener("mousedown", handleClick);
   }, [pickerOpen]);
 
+  // Recovery may arrive before or after disposal. Allow one automatic
+  // reconnect per auth notification, and allow the user to retry manually.
+  useEffect(() => {
+    authRevisionRef.current = authRevision;
+    if (userId && !memoStoreRef.current && lastReconnect.current !== null && lastReconnect.current !== authRevision) {
+      lastReconnect.current = authRevision;
+      setMemoConnection(version => version + 1);
+    }
+  }, [userId, authRevision]);
+
+  const { dismissScope } = toast;
+  useEffect(() => {
+    if (!userId) return;
+    const store = getMemoAutosave(userId);
+    memoStoreRef.current = store;
+    let previous: MemoSnapshot | undefined;
+    const unsubscribe = store.subscribe((snapshot, disposed) => {
+      if (disposed) {
+        memoStoreRef.current = null;
+        setMemoSnapshot({
+          work_memo: { ...EMPTY_MEMOS.work_memo, status: "failed" },
+          meeting_memo: { ...EMPTY_MEMOS.meeting_memo, status: "failed" },
+          personal_memo: { ...EMPTY_MEMOS.personal_memo, status: "failed" },
+        });
+        if (lastReconnect.current !== authRevisionRef.current) {
+          lastReconnect.current = authRevisionRef.current;
+          setMemoConnection(version => version + 1);
+        }
+        return;
+      }
+      for (const field of Object.values(MEMO_DB_KEYS)) {
+        if (snapshot[field].loaded) lastReconnect.current = null;
+        if ((snapshot[field].status === "saved" || snapshot[field].status === "conflict") && snapshot[field] !== previous?.[field]) {
+          // These states supersede the failure notification for this field.
+          dismissScope(memoToastScope(userId, field));
+        }
+      }
+      previous = snapshot;
+      setMemoSnapshot(snapshot);
+    });
+    return () => {
+      memoStoreRef.current = null;
+      unsubscribe();
+    };
+  }, [userId, memoConnection, dismissScope]);
+
   // 초기 로드
   useEffect(() => {
-    const supabase = createClient();
-    supabase.auth.getUser().then(async ({ data }) => {
-      const uid = data.user?.id ?? null;
-      setUserId(uid);
-      if (uid) {
-        const today = todayKey();
-        let todayTodos = await getTodos(uid, today);
-        todayTodos = await doCarryoverAsync(uid, today, todayTodos);
+    if (userId === undefined && !authFailed) return;
+    if (!userId) { setHydrated(true); return; }
+    let active = true;
+    const today = todayKey();
+    const loadTodos = getTodos(userId, today).then(todayTodos =>
+      active ? doCarryoverAsync(userId, today, todayTodos) : todayTodos
+    );
+    loadTodos.then(todayTodos => {
+      if (active) {
         setTodos(todayTodos);
-
-        const memoData = await getMemos(uid);
-        setMemos({
-          업무: memoData.work_memo     ?? "",
-          회의: memoData.meeting_memo  ?? "",
-          개인: memoData.personal_memo ?? "",
-        });
+        setHydrated(true);
       }
-      setHydrated(true);
     });
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [userId, authFailed]);
 
   // 할 일 저장 (Supabase)
   useEffect(() => {
@@ -276,45 +387,42 @@ export default function TodoMemo() {
   ];
   while (pickerCells.length % 7 !== 0) pickerCells.push(null);
 
-  // 메모 변경 (debounce 500ms → Supabase 저장)
   const handleMemoChange = (value: string) => {
-    const saveAttempt = ++memoSaveAttemptRef.current;
-    setMemos((prev) => ({ ...prev, [memoTab]: value }));
-    setSaveStatus("saving");
-    if (debounceRef.current)   clearTimeout(debounceRef.current);
-    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-    debounceRef.current = setTimeout(async () => {
-      if (!userId) {
-        if (memoSaveAttemptRef.current === saveAttempt) setSaveStatus("idle");
-        return;
-      }
-      try {
-        await upsertMemos(userId, { [MEMO_DB_KEYS[memoTab]]: value });
-        if (memoSaveAttemptRef.current !== saveAttempt) return;
-        setSaveStatus("saved");
-        savedTimerRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
-      } catch {
-        if (memoSaveAttemptRef.current === saveAttempt) setSaveStatus("idle");
-        toast.error(t("todo_memo_save_fail"));
-      }
-    }, 500);
+    if (!userId) return;
+    const field = MEMO_DB_KEYS[memoTab];
+    const scope = memoToastScope(userId, field);
+    toast.dismissScope(scope);
+    memoStoreRef.current?.edit(field, value, () => toast.error(t("todo_memo_save_fail"), scope), displayedMemo);
   };
 
-  const handleTabChange = (tab: MemoTab) => {
-    memoSaveAttemptRef.current += 1;
-    setMemoTab(tab);
-    setSaveStatus("idle");
-    if (debounceRef.current) clearTimeout(debounceRef.current);
+  const retryMemo = () => {
+    if (authFailed) { retryAuth(); return; }
+    if (!userId) return;
+    const field = MEMO_DB_KEYS[memoTab];
+    const scope = memoToastScope(userId, field);
+    const onFailure = () => toast.error(t("todo_memo_save_fail"), scope);
+    const store = memoStoreRef.current;
+    if (displayedMemo.conflict) {
+      if (store?.reapply(field, onFailure, displayedMemo)) toast.dismissScope(scope);
+      return;
+    }
+    toast.dismissScope(scope);
+    if (!store) {
+      lastReconnect.current = authRevisionRef.current;
+      setMemoConnection(version => version + 1);
+    } else store.retry(field, onFailure, displayedMemo);
   };
 
-  const clearMemo = () => setConfirmAction("memo");
+  const handleTabChange = (tab: MemoTab) => setMemoTab(tab);
+
+  const clearMemo = () => setConfirmAction({ field: memoField, displayed: displayedMemo });
   const doClearMemo = () => {
-    memoSaveAttemptRef.current += 1;
-    setMemos((prev) => ({ ...prev, [memoTab]: "" }));
-    if (userId) upsertMemos(userId, { [MEMO_DB_KEYS[memoTab]]: "" }).catch(() => { toast.error(t("todo_memo_clear_fail")); });
-    setSaveStatus("idle");
-    if (debounceRef.current)   clearTimeout(debounceRef.current);
-    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    if (userId && confirmAction && confirmAction !== "completed") {
+      const { field, displayed } = confirmAction;
+      const scope = memoToastScope(userId, field);
+      toast.dismissScope(scope);
+      memoStoreRef.current?.clear(field, () => toast.error(t("todo_memo_clear_fail"), scope), displayed);
+    }
     setConfirmAction(null);
   };
 
@@ -397,7 +505,7 @@ export default function TodoMemo() {
           onCancel={() => setConfirmAction(null)}
         />
       )}
-      {confirmAction === "memo" && (
+      {confirmAction && confirmAction !== "completed" && (
         <ConfirmModal
           message={t("todo_confirm_memo")}
           onConfirm={doClearMemo}
@@ -651,8 +759,18 @@ export default function TodoMemo() {
               {saveStatus === "saved" && (
                 <span className="text-xs text-emerald-500 font-medium">{t("todo_memo_saved")}</span>
               )}
+              {saveStatus === "failed" && (
+                <>
+                  <span role="status" className="text-xs text-red-500 font-medium">{t("todo_memo_failed")}</span>
+                  <button type="button" onClick={retryMemo} disabled={!userId && !authFailed}
+                    className="text-xs text-(--wk-accent) underline underline-offset-2">
+                    {t(authFailed ? "todo_memo_reconnect" : "todo_memo_retry")}
+                  </button>
+                </>
+              )}
               <button
                 onClick={clearMemo}
+                disabled={!userId || !memoLoaded || saveStatus === "conflict"}
                 aria-label={t("todo_memo_clear_aria")}
                 className="p-1 rounded-lg text-slate-500 dark:text-zinc-400 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-400 transition-colors"
               >
@@ -666,27 +784,46 @@ export default function TodoMemo() {
               <button
                 key={id}
                 onClick={() => handleTabChange(id)}
+                aria-pressed={memoTab === id}
                 className={[
-                  "px-1 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap truncate min-w-0",
+                  "px-1 py-1.5 rounded-lg text-xs font-medium transition-colors flex flex-col items-center justify-center min-w-0",
                   memoTab === id
                     ? "bg-[#6C63FF] text-white shadow-sm"
                     : "text-slate-500 dark:text-zinc-400 hover:text-slate-700 dark:hover:text-zinc-200",
                 ].join(" ")}
               >
-                {t(labelKey)}
+                <span className="max-w-full truncate">{t(labelKey)}</span>
+                {memoTab !== id && memoSnapshot[MEMO_DB_KEYS[id]].status === "conflict" && (
+                  <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">{t("todo_memo_conflict_badge")}</span>
+                )}
+                {memoTab !== id && memoSnapshot[MEMO_DB_KEYS[id]].status === "failed" && (
+                  <span className="text-[10px] font-semibold text-red-700 dark:text-red-300">{t("todo_memo_failed_badge")}</span>
+                )}
               </button>
             ))}
           </div>
 
+          {saveStatus === "conflict" && conflict && (
+            <div role="status" className="rounded-lg border border-amber-400/60 p-3 text-xs space-y-2">
+              <p className="font-medium text-amber-700 dark:text-amber-300">{t("todo_memo_conflict")}</p>
+              <p>{t("todo_memo_server_value")}</p>
+              <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-100 dark:bg-zinc-800 p-2">{conflict.value || t("todo_memo_empty")}</pre>
+              <div className="flex flex-wrap gap-3">
+                <button type="button" onClick={retryMemo} className="text-(--wk-accent) underline">{t("todo_memo_reapply")}</button>
+                <button type="button" onClick={() => memoStoreRef.current?.useServer(memoField, displayedMemo)} className="underline">{t("todo_memo_use_server")}</button>
+              </div>
+            </div>
+          )}
           <textarea
-            value={memos[memoTab]}
+            value={memoValue}
             onChange={(e) => handleMemoChange(e.target.value)}
+            disabled={!userId || !memoLoaded}
             placeholder={t("todo_memo_placeholder")}
             className="flex-1 min-h-[200px] px-4 py-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm text-slate-800 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 resize-none focus:outline-none focus:ring-2 focus:ring-[#6C63FF]/40 transition"
           />
 
           <p className="text-xs text-slate-500 dark:text-zinc-400 text-right">
-            {memos[memoTab].length}자
+            {memoValue.length}자
           </p>
         </div>
       </div>
