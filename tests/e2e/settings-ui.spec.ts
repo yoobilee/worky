@@ -1,10 +1,98 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page, type Request, type Response } from "@playwright/test";
 import { workspace } from "./fixtures/workspace";
 import AxeBuilder from "@axe-core/playwright";
 
 test.use({ serviceWorkers: "block", timezoneId: "Asia/Seoul" });
 
 const sections = ["info", "leave", "greeting", "job", "menu", "help", "language", "github", "notif"];
+const englishHeadings: Record<string, string> = {
+  info: "My Info", leave: "Leave", greeting: "Custom Greeting", job: "Job Type", menu: "Menu",
+  help: "Help", language: "Language Settings", github: "GitHub Integration", notif: "Notifications",
+};
+
+async function visitLoadedSettings(page: Page, section: string) {
+  const started = performance.now();
+  const relevant = (request: Request) => {
+    const path = new URL(request.url()).pathname;
+    return path === "/auth/v1/user" || path === "/rest/v1/user_settings" ? path : undefined;
+  };
+  const requests = new Map<Request, { path: string; status: number | "pending" | "failed" }>();
+  let renderError = false;
+  const onPageError = () => { renderError = true; };
+  const onRequest = (request: Request) => {
+    const path = relevant(request);
+    if (path) requests.set(request, { path, status: "pending" });
+  };
+  const onResponse = (response: Response) => {
+    const entry = requests.get(response.request());
+    if (entry) entry.status = response.status();
+  };
+  const onFailed = (request: Request) => {
+    const entry = requests.get(request);
+    if (entry) entry.status = "failed";
+  };
+  page.on("request", onRequest);
+  page.on("response", onResponse);
+  page.on("requestfailed", onFailed);
+  page.on("pageerror", onPageError);
+  try {
+    // A fresh document must complete the settings read before the section is rendered.
+    const [request] = await Promise.all([
+      page.waitForRequest(request => {
+        const url = new URL(request.url());
+        return request.method() === "GET" && url.pathname === "/rest/v1/user_settings" &&
+          url.searchParams.get("select")?.includes("sender_info") === true;
+      }),
+      page.goto(`/settings?section=${section}`),
+    ]);
+    const response = await request.response();
+    expect(response?.ok(), `Settings read for ${section}`).toBe(true);
+    await expect(page.locator(`.st-nav button[data-section="${section}"]`)).toHaveAttribute("aria-current", "page");
+    await expect(page.locator(".st-section-heading h2")).toBeVisible();
+    await expect(page.locator(".st-section-heading h2")).toHaveText(englishHeadings[section]);
+    expect(await page.locator("main").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  } catch (error) {
+    const visible = (selector: string) => page.locator(selector).isVisible().catch(() => false);
+    const state = renderError ? "render-error" : await visible(".st-loading") ? "loading" :
+      await visible(".st-load-error") ? "error" : await visible(".st-section-heading h2") ? "ready" : "unknown";
+    console.log("Diagnostic: " + JSON.stringify({ section, path: new URL(page.url()).pathname,
+      state, elapsed: Math.round(performance.now() - started), requests: [...requests.values()] }));
+    throw error;
+  } finally {
+    page.off("request", onRequest);
+    page.off("response", onResponse);
+    page.off("requestfailed", onFailed);
+    page.off("pageerror", onPageError);
+  }
+}
+
+for (const [source, pattern] of [["인증", "**/auth/v1/user"], ["설정", "**/rest/v1/user_settings?**"]] as const) {
+  test(`초기 ${source} 조회 실패는 기본 설정을 표시하지 않고 재시도할 수 있다`, async ({ page }) => {
+    await workspace(page);
+    await page.setViewportSize({ width: 320, height: 844 });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    await page.route(pattern, async route => {
+      await pending;
+      await route.abort("failed");
+    });
+    try {
+      await page.goto("/settings?section=info");
+      await expect(page.locator(".st-loading")).toBeVisible();
+      await expect(page.locator(".st-section-heading h2")).toHaveCount(0);
+      release();
+      // PostgREST can retry a rejected transport request before reporting the failure.
+      const failure = page.locator(".st-load-error");
+      await failure.waitFor({ state: "visible" });
+      await expect(failure).toContainText("설정을 불러오지 못했습니다");
+      await expect(page.locator(".st-section-heading h2")).toHaveCount(0);
+      await page.unroute(pattern);
+      await failure.getByRole("button", { name: "다시 시도" }).click();
+      await expect(page.getByLabel("이름", { exact: true })).toHaveValue("Worky");
+      await expect(failure).toHaveCount(0);
+    } finally { release(); }
+  });
+}
 
 test("저장 대기·실패는 완료로 표시하지 않고 입력과 재시도를 보존한다", async ({ page }) => {
   const { settings } = await workspace(page);
@@ -332,9 +420,7 @@ test("프리셋 확인·취소, 메뉴 키보드 정렬, 도움말과 언어 재
   await page.reload();
   await expect(page.getByRole("button", { name: "English", exact: true })).toHaveAttribute("aria-pressed", "true");
   for (const section of sections) {
-    await page.goto(`/settings?section=${section}`);
-    await expect(page.locator(".st-section-heading h2")).toBeVisible();
-    expect(await page.locator("main").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await test.step(`English settings revisit: ${section}`, () => visitLoadedSettings(page, section));
   }
   expect(settings.language).toBe("en"); expect(errors).toEqual([]); expect(networkErrors).toEqual([]);
 });
