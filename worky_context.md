@@ -1,12 +1,109 @@
 # Worky 프로젝트 컨텍스트
 
+이 문서는 **제품 로드맵**과 **현재 작업 상태**의 기준 문서다. 공통 개발 규칙은 [`AGENTS.md`](./AGENTS.md)를 따른다. "참고 정보" 아래 내용은 작성 시점의 기록이므로 실제 코드와 대조해서 사용한다.
+
+## 제품 로드맵
+
+Phase 구분은 현재의 개발 방향이며, 사용자 결정에 따라 작업 순서를 조정할 수 있다. 제품 방향과 디자인 원칙은 `AGENTS.md` 1·4절을 따른다.
+
+### Phase 0. 기존 작업 및 협업 환경 정리
+
+완료:
+- 메모 자동 저장 RPC 전환 및 PR #171 병합
+- 운영 DB 마이그레이션 4개 적용 (사용자 보고 기준)
+- Issue #163 종료
+
+남은 작업:
+- 직접 쓰기 차단 이후 운영 메모 저장 최종 검증
+- 공통 협업 문서 정리 및 신규 PR 병합
+- PR #172 대체 종료
+- `guest-smoke.spec.ts` 로컬 변경 검토 및 처리
+- `.codex/` 내부 설정 검토 및 보존 여부 결정
+- v1.6.4 이후 변경 사항 릴리스 정리
+
+### Phase 1. Worky 웹 전체 리디자인
+
+완료:
+- Worky OS — Calm Future 디자인 방향 수립
+- 홈 및 작업 공간 UI 개편
+- 설정 UI 개편
+
+남은 작업:
+- 실제 라우트 및 전체 페이지 목록 조사
+- 페이지별 리디자인 완료 여부와 완료 기준 확정
+- 전체 리디자인 진척률 산정
+- 캘린더 UI 디자인 및 구현
+- 나머지 페이지 순차 개편
+- 전체 디자인 일관성 및 사용자 흐름 통합 검증
+
+디자인은 사용자와 ChatGPT가 공동으로 기획하고 ChatGPT가 시안 또는 프로토타입을 제작한다. Claude Code와 Codex CLI는 확정된 디자인을 구현한다. 실제 페이지 조사 전까지 전체 리디자인 진척률을 임의로 산정하지 않는다.
+
+### Phase 2. Worky 다운로드 서비스
+
+- 기존 `worky-desktop` 저장소 및 프로그램 현황 조사
+- 설치 파일 생성 및 배포 구조 확인
+- Worky 웹사이트 내 다운로드 페이지 디자인 및 구현
+- 기존 Worky Desktop 다운로드 지원
+- GitHub Releases 기반 설치 파일 배포 검토
+- 버전 및 업데이트 관리 체계 구축
+
+기존 Worky Desktop은 독립 제품으로 유지한다.
+
+### Phase 3. Worky Reminder
+
+Worky와 연동되는 독립적인 경량 데스크톱 프로그램을 개발한다. Worky Reminder는 가칭이며 세부 제품 설계는 사용자와 ChatGPT가 공동으로 진행한다.
+
+확정된 핵심 요구사항:
+- 스티커 메모 형태로 사용
+- 메모별 날짜 및 시간 지정
+- 지정된 시간에 리마인더 팝업 표시
+- 사용자가 직접 확인 또는 닫기 버튼을 누르기 전까지 팝업 자동 소거 금지
+- Worky 웹사이트에서 설치 파일 다운로드 제공
+
+추후 설계 및 확정할 항목:
+- 백그라운드 실행 및 시스템 트레이
+- Windows 시작 시 자동 실행
+- 절전 또는 종료 중 놓친 알림 처리
+- Worky 계정, 메모 및 캘린더 연동 범위
+- 기술 스택 및 독립 저장소 구성
+- 오프라인 사용 및 동기화 정책
+
+### 별도 기술 개선 과제
+
+현재 제품 개발을 무조건 차단하지 않는다. 위험도에 따라 사용자와 ChatGPT가 처리 시점을 결정한다.
+
+- `test:db:security`의 기존 cross-owner `delete_empty_todo` 실패 및 이후 미실행 검사 12개
+- Issue #158 과거 할 일 조회 개선
+- Issue #157 GitHub Actions 동시 실행 문제
+- Issue #103 리뷰 판정 로직 개선
+- Issue #82 자동 병합 메시지 개선
+- 사용자 승인과 자동 병합 정책의 충돌
+- 로컬 AI와 CI 에이전트의 동시 수정 위험
+- 구현 담당과 독립 리뷰 담당의 분리
+- 자동 병합 커밋 메시지 형식
+- `AGENTS.md` 변경에 대한 CI 프롬프트 인젝션 보호 여부
+
+## 현재 작업 상태 (2026-12-27)
+
+작업 교대 시 이 절을 덮어써 최신 상태와 검증 결과만 남긴다. Issue·PR·CI의 상세 상태는 GitHub를 확인한다.
+
+- 기준: `master` `b76a4c5`
+- 진행 중: 협업 문서 정리 (`docs/ai-collaboration` 브랜치의 Draft PR, 사용자 검토·병합 대기). PR #172는 이 PR 병합 후 대체 종료
+- 다음 확인: 운영 앱의 메모 저장 검증
+- 운영 DB 주의사항: `AGENTS.md` 7절
+- 보존할 로컬 항목: `tests/e2e/guest-smoke.spec.ts` 미커밋 수정, `.codex/` 미추적 폴더
+
+---
+
+# 참고 정보
+
 ## 프로젝트 개요
 - **이름:** Worky — AI 업무 보조 도구
 - **대상:** 신입사원 (사무직, 외국인 신입사원 포함 — 한국어/영어 다국어 지원)
 - **배포:** https://worky-ai.vercel.app
 - **GitHub:** https://github.com/yoobilee/worky
-- **버전:** v1.4.0 (2026-07-04)
-- **기술 스택:** Next.js 15.3.9 (App Router), React 19, TypeScript, Tailwind CSS 4, Groq API, Vercel
+- **버전:** `package.json`, [`CHANGELOG.md`](./CHANGELOG.md) 참조
+- **기술 스택:** `AGENTS.md` 5절
 
 ## AI 모델
 - **모델:** `openai/gpt-oss-120b` (Groq)
@@ -23,10 +120,7 @@
 - **Gmail API:** 활성화됨 (gmail.send 스코프)
 - **Vercel 환경변수:** NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, GROQ_API_KEY, KAKAO_REST_API_KEY, NEXT_PUBLIC_KAKAO_MAP_KEY
 - **KAKAO_REST_API_KEY:** 서버사이드 전용 (카카오 로컬 API — /api/kakao-places)
-- **미들웨어 인증 (신규):** `src/middleware.ts`에서 서버 사이드로 인증 체크. `/login`, `/auth/callback`,
-  `/api/**`, 정적 이미지 확장자를 제외한 모든 경로에서 비로그인 시 `/login`으로 강제 리다이렉트.
-- **API 라우트 인증 (신규):** `/api/groq`, `/api/kakao-places` 모두 `supabase.auth.getUser()`로 로그인
-  여부 확인 후 미인증 시 401 반환.
+- **미들웨어·API 라우트 인증:** `AGENTS.md` 5절
 
 ## Supabase 테이블
 | 테이블 | 설명 |
@@ -170,9 +264,8 @@ src/
   글래스모피즘이 유지되고 있음, 웹과 다른 케이스).
 
 ## 다국어 지원 (i18n) — v1.4.0 신규
-- **지원 언어:** 한국어(기본), 영어
-- **구조:** `useLocale()` 훅으로 `t('키')` 또는 `tFormat(t('키'), {변수})` 형태로 사용
-- **저장 위치:** `user_settings.language` 컬럼, 설정 페이지의 "언어 설정" 섹션에서 변경 가능
+사용 규칙은 `AGENTS.md` 6절을 따른다.
+
 - **적용 범위:** 사이드바, 홈 화면, 설정 전체, 거래처/구성원 관리, 캘린더, 알림 벨, AI 페이지 10개
   (UI 텍스트만 — AI가 생성하는 결과물 자체 언어는 아직 미적용, 향후 과제)
 - **날짜/요일 포맷:** locale 분기 처리 (한국어 "7월 5일 (일)" / 영어 "Jul 5 (Sun)" 등),
@@ -360,7 +453,7 @@ src/
   `git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z` 후 재생성.
 - **GitHub Release의 "Latest" 표시:** 태그 생성 시각이 아니라 릴리스 *생성* 시각 기준이라,
   과거 버전을 나중에 릴리스하면 최신 표시가 뒤바뀔 수 있음 — `gh release edit vX.Y.Z --latest`로 수정.
-- **현재 버전:** v1.4.0 (package.json version 필드와 동기화됨)
+- **현재 버전:** `package.json`의 `version` 필드 참조
 
 ## 사이드바
 - 접기/펼치기 토글
@@ -370,23 +463,8 @@ src/
 - 다국어 지원(MENU_LOCALE_MAP으로 href → 번역 키 매핑, 신규)
 
 ## 코딩 컨벤션
-- 컴포넌트: 함수형, TypeScript interface
-- API 호출은 반드시 서버 사이드 (api/groq/route.ts 등), **로그인 인증 체크 필수(신규 원칙)**
-- 에러 처리: `useToast()`로 toast.error()/toast.success() 사용, 빈 `.catch(() => {})` 금지,
-  에러 메시지에는 `role="alert"` 포함(신규)
-- 한국어 UI가 기본이지만 **하드코딩 금지 — 다국어 텍스트는 `t()`/`tFormat()` 사용(신규 원칙)**
-- localStorage는 Supabase와 이중 저장 시 캐시 역할만 담당 — Supabase에 저장 가능한 데이터를
-  localStorage에만 저장하지 말 것, 빈 값으로 덮어쓰기 금지
-- Supabase 스키마 변경(컬럼 추가/삭제)은 항상 사용자가 직접 Supabase SQL Editor에서 실행
-  (Claude가 마이그레이션 자동 실행 금지)
-- 페이지/컴포넌트의 초기 로딩 가드는 `if (!hydrated) return null` 대신,
-  실제 콘텐츠와 동일한 wrapper + animate-pulse 스켈레톤으로 처리 (레이아웃 시프트 방지)
-- **모달/오버레이는 `createPortal`로 `document.body`에 직접 렌더링(신규 원칙)** — 스크롤 가능한
-  컨테이너 안에 두면 `position: fixed` 기준점이 어긋나 화면 일부만 덮이는 버그가 있었음
-- **인라인 SVG 아이콘 직접 작성 지양(신규 원칙)** — Tabler Icons 컴포넌트 사용 우선,
-  과거 좌표 오류로 아이콘이 깨진 사례 있음
-- 작업 완료 후 항상 git add, commit, push
-- 새 버전 배포 시 CHANGELOG.md 갱신 → package.json version 갱신 → 태그 push 순서 준수(신규)
+
+Worky 웹의 규칙은 [`AGENTS.md`](./AGENTS.md)에서 관리한다.
 
 ---
 
