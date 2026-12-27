@@ -4,6 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { runMemoSecurityChecks, runMemoTimestampSecurityChecks } from './memo-checks.mjs';
+import { createLegacyMemo, runMemoRpcChecks } from './memo-rpc-checks.mjs';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const image = 'public.ecr.aws/supabase/postgres:17.6.1.165';
@@ -202,6 +203,7 @@ try {
   }
   assertSQL(expressions.join(' AND '), '240 effective anon/authenticated table privileges match');
   assertSQL("NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' AND NOT c.relrowsecurity)", 'all fixture public tables have RLS');
+  const legacyUser = createLegacyMemo(run, pass);
   run(`BEGIN; ${memoVersionMigration} COMMIT;`, 'apply memo version trigger');
   run(`BEGIN; ${memoVersionMigration} COMMIT;`, 'repeat memo version trigger');
   pass('memo version migration applies and reruns');
@@ -210,6 +212,8 @@ try {
   run(`BEGIN; ${memoFieldMigration} COMMIT;`, 'repeat memo field versions');
   pass('memo field migration applies and reruns');
   runMemoSecurityChecks({ run, pass, actorA, actorB });
+  runMemoRpcChecks({ run, pass, actorA, actorB, legacyUser, guestId: designatedGuest,
+    apply: file => run(`BEGIN; ${read(`../../migrations/${file}`)} COMMIT;`, file) });
   assertSQL(`(SELECT count(*) FROM public.members)=1 AND (SELECT count(*) FROM public.seating_desks)=1`, 'authenticated cannot read other owner rows', asA);
   run(`BEGIN; ${asA} INSERT INTO public.seating_desks(user_id,member_id) VALUES ('${actorA}','${memberA}'), ('${actorA}',NULL); UPDATE public.seating_desks SET x=10,member_id=NULL WHERE id='${deskA}'; UPDATE public.seating_desks SET member_id='${memberA}' WHERE id='${deskA}'; ROLLBACK;`, 'valid desk CRUD');
   pass('same-owner and NULL member INSERT/UPDATE allowed');

@@ -5,8 +5,10 @@ import WebSocket from "ws";
 
 import type { Database } from "../../src/types/supabase";
 import { workspace, greeting } from "./fixtures/workspace";
-import { memoResponseIds, safeMemoErrorCode, safeMemoRequest } from "./fixtures/safeMemoRequest";
+import { memoReceipt, safeMemoErrorCode, safeMemoRequest } from "./fixtures/safeMemoRequest";
 
+const memoRpc = "/rest/v1/rpc/save_memo_field";
+type MemoRpcArgs = Database["public"]["Functions"]["save_memo_field"]["Args"];
 const APP_URL = "http://127.0.0.1:3000";
 const GUEST_EMAIL = "guest@worky-demo.com";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -16,7 +18,6 @@ if (process.env.WORKY_LOCAL_SECURITY_E2E !== "1" || process.env.NEXT_PUBLIC_SUPA
 }
 
 type MemoClient = SupabaseClient<Database>;
-type MemoRow = Database["public"]["Tables"]["memos"]["Row"];
 type AuthenticatedTestUser = {
   supabase: MemoClient;
   user: User;
@@ -150,23 +151,32 @@ async function readMemo(fixture: Pick<AuthenticatedTestUser, "supabase" | "user"
   return data;
 }
 
-async function restoreOriginalMemo(fixture: MemoFixture) {
-  const restoredWorkMemo = fixture.originalExists ? fixture.originalWorkMemo : "";
-  const { data, error } = await fixture.supabase.from("memos")
-    .upsert(
-      { user_id: fixture.user.id, work_memo: restoredWorkMemo,
-        meeting_memo: fixture.originalExists ? fixture.originalMeetingMemo : "",
-        personal_memo: fixture.originalExists ? fixture.originalPersonalMemo : "" },
-      { onConflict: "user_id" },
-    )
-    .select("user_id, work_memo, meeting_memo, personal_memo")
-    .single();
-  if (error) throw new Error("Original memo restoration failed.");
+async function saveField(fixture: AuthenticatedTestUser, args: MemoRpcArgs) {
+  return memoReceipt(await safeMemoRequest(new URL(memoRpc, fixture.supabaseUrl).href, {
+    method: "POST", headers: { apikey: fixture.anonKey, authorization: `Bearer ${fixture.accessToken}`,
+      "content-type": "application/json" },
+    body: JSON.stringify(args),
+  }));
+}
 
-  expect(data.user_id).toBe(fixture.user.id);
-  expect(data.work_memo).toBe(restoredWorkMemo);
-  expect(data.meeting_memo).toBe(fixture.originalExists ? fixture.originalMeetingMemo : "");
-  expect(data.personal_memo).toBe(fixture.originalExists ? fixture.originalPersonalMemo : "");
+async function restoreOriginalMemo(fixture: MemoFixture) {
+  const expected = {
+    work_memo: fixture.originalExists ? fixture.originalWorkMemo : "",
+    meeting_memo: fixture.originalExists ? fixture.originalMeetingMemo : "",
+    personal_memo: fixture.originalExists ? fixture.originalPersonalMemo : "",
+  };
+  for (const field of ["work_memo", "meeting_memo", "personal_memo"] as const) {
+    const row = await readMemo(fixture);
+    if (row && row[field] === expected[field]) continue;
+    const value = expected[field];
+    if (value === null) throw new Error("Cannot restore a changed legacy null through the memo RPC");
+    const result = await saveField(fixture, {
+      p_field: field, p_value: value, p_id: row?.id ?? null, p_version: row?.[`${field}_version`] ?? null,
+      p_mutation: crypto.randomUUID(),
+    });
+    expect(result.status).toBe("saved");
+  }
+  expect(await readMemo(fixture)).toMatchObject({ user_id: fixture.user.id, ...expected });
 }
 
 const test = base.extend<{ memo: MemoFixture }>({
@@ -205,8 +215,8 @@ const test = base.extend<{ memo: MemoFixture }>({
         const url = new URL(request.url());
         const mutating = MUTATING_METHODS.has(request.method());
 
-        if (url.pathname.startsWith("/rest/v1/rpc/") ||
-          (mutating && (url.origin !== supabaseOrigin || url.pathname !== "/rest/v1/memos"))) {
+        if ((url.pathname.startsWith("/rest/v1/rpc/") && url.pathname !== memoRpc) ||
+          (mutating && (url.origin !== supabaseOrigin || url.pathname !== memoRpc || request.method() !== "POST"))) {
           await route.abort("blockedbyclient");
           return;
         }
@@ -216,25 +226,15 @@ const test = base.extend<{ memo: MemoFixture }>({
         }
 
         if (mutating) {
-          const payload = request.postDataJSON() as Partial<MemoRow>;
-          if (request.method() === "PATCH") {
-            expect(Object.keys(payload).sort()).toEqual(["work_memo", "work_memo_mutation"]);
-            expect(url.searchParams.get("user_id")).toBe(`eq.${authenticated.user.id}`);
-            expect(url.searchParams.get("id")).toMatch(/^eq\.[0-9a-f-]{36}$/);
-            expect(url.searchParams.get("work_memo_version")).toMatch(/^(eq\..+|is\.null)$/);
-          } else {
-            expect(request.method()).toBe("POST");
-            expect(Object.keys(payload).sort()).toEqual(["user_id", "work_memo", "work_memo_mutation"]);
-            expect(payload.user_id).toBe(authenticated.user.id);
-            expect(request.headers().prefer).toContain("resolution=ignore-duplicates");
-          }
-          expect(payload.work_memo_mutation).toMatch(/^[0-9a-f-]{36}$/);
-          expect([
-            fixture.createdText,
-            fixture.failedText,
-            fixture.updatedText,
-            "",
-          ]).toContain(payload.work_memo);
+          const payload = request.postDataJSON() as MemoRpcArgs;
+          expect(Object.keys(payload).sort()).toEqual(["p_field", "p_id", "p_mutation", "p_value", "p_version"]);
+          expect(payload.p_field).toBe("work_memo");
+          expect(payload.p_id === null || /^[0-9a-f-]{36}$/.test(payload.p_id)).toBe(true);
+          expect(payload.p_version === null || /^[0-9a-f-]{36}$/.test(payload.p_version)).toBe(true);
+          if (!payload.p_id) expect(payload.p_version).toBeNull();
+          expect(payload.p_mutation).toMatch(/^[0-9a-f-]{36}$/);
+          expect([fixture.createdText, fixture.failedText, fixture.updatedText, ""]).toContain(payload.p_value);
+          expect(request.headers().authorization === `Bearer ${authenticated.accessToken}`).toBe(true);
         }
 
         // Reuse the refreshed-token-aware auth header pattern from CRUD E2E.
@@ -300,20 +300,14 @@ const test = base.extend<{ memo: MemoFixture }>({
 function isMemoResponse(response: Response, fixture: MemoFixture, method: "GET" | "WRITE", value?: string) {
   const request = response.request();
   const url = new URL(response.url());
-  if (url.origin !== new URL(fixture.supabaseUrl).origin ||
-    url.pathname !== "/rest/v1/memos") {
-    return false;
-  }
+  if (url.origin !== new URL(fixture.supabaseUrl).origin) return false;
   if (method === "GET") {
-    return request.method() === "GET" && url.searchParams.get("user_id") === `eq.${fixture.user.id}`;
+    return url.pathname === "/rest/v1/memos" && request.method() === "GET" &&
+      url.searchParams.get("user_id") === `eq.${fixture.user.id}`;
   }
-
-  if (request.method() !== "POST" && request.method() !== "PATCH") return false;
-  const payload = request.postDataJSON() as Partial<MemoRow>;
-  const ownerMatches = request.method() === "PATCH"
-    ? url.searchParams.get("user_id") === `eq.${fixture.user.id}`
-    : payload.user_id === fixture.user.id;
-  return ownerMatches && payload.work_memo === value;
+  if (url.pathname !== memoRpc || request.method() !== "POST") return false;
+  const payload = request.postDataJSON() as MemoRpcArgs;
+  return payload.p_field === "work_memo" && payload.p_value === value;
 }
 
 async function expectSuccessfulResponse(pending: Promise<Response>, stage: string) {
@@ -348,7 +342,7 @@ async function openWorkMemo(page: Page, memo: MemoFixture) {
   return textarea;
 }
 
-base("격리 PostgREST 최초 메모 행 동시 삽입에서 서로 다른 필드를 보존한다", async () => {
+async function freshAccount(): Promise<AuthenticatedTestUser> {
   // Use a fresh Auth user so retries and a different test order cannot leave
   // an existing row behind. The isolated stack removes this account on exit.
   const { url: supabaseUrl, anonKey } = requiredEnvironment();
@@ -360,30 +354,137 @@ base("격리 PostgREST 최초 메모 행 동시 삽입에서 서로 다른 필�
     email: `first-memo-${crypto.randomUUID()}@example.test`, password: crypto.randomUUID(),
   });
   if (error || !data.user || !data.session) throw new Error("Fresh isolated memo account creation failed");
-  const memo = { supabase, user: data.user, accessToken: data.session.access_token, anonKey, supabaseUrl };
+  return { supabase, user: data.user, accessToken: data.session.access_token, anonKey, supabaseUrl };
+}
+
+base("격리 PostgREST 최초 메모 행 동시 삽입에서 서로 다른 필드를 보존한다", async () => {
+  const memo = await freshAccount();
   expect(await readMemo(memo)).toBeNull();
   const fields = ["work_memo", "meeting_memo"] as const;
-  const headers = { apikey: memo.anonKey, authorization: `Bearer ${memo.accessToken}`, "content-type": "application/json" };
-  const insert = new URL("/rest/v1/memos?on_conflict=user_id&select=id", memo.supabaseUrl);
-  const attempts = fields.map(field => safeMemoRequest(insert.href, {
-    method: "POST", headers: { ...headers, prefer: "resolution=ignore-duplicates,return=representation" },
-    body: JSON.stringify({ user_id: memo.user.id, [field]: field, [`${field}_mutation`]: crypto.randomUUID() }),
-  }).then(memoResponseIds));
+  const attempts = fields.map(field => saveField(memo, {
+    p_field: field, p_value: field, p_id: null, p_version: null, p_mutation: crypto.randomUUID(),
+  }));
   const results = await Promise.all(attempts);
-  expect(results.map(ids => ids.length).sort()).toEqual([0, 1]);
+  expect(results.map(result => result.status).sort()).toEqual(["conflict", "saved"]);
   const initial = (await readMemo(memo))!;
-  const loser = fields[results[0].length ? 1 : 0];
+  const loser = fields[results[0].status === "saved" ? 1 : 0];
   expect(initial[loser]).toBe("");
   expect(initial[`${loser}_version`]).toBeNull();
-  const patch = new URL("/rest/v1/memos?select=id", memo.supabaseUrl);
-  patch.searchParams.set("user_id", `eq.${memo.user.id}`);
-  patch.searchParams.set("id", `eq.${initial.id}`);
-  patch.searchParams.set(`${loser}_version`, "is.null");
-  expect(memoResponseIds(await safeMemoRequest(patch.href, {
-    method: "PATCH", headers: { ...headers, prefer: "return=representation" },
-    body: JSON.stringify({ [loser]: loser, [`${loser}_mutation`]: crypto.randomUUID() }),
-  }))).toEqual([initial.id]);
+  expect(await saveField(memo, {
+    p_field: loser, p_value: loser, p_id: initial.id, p_version: null, p_mutation: crypto.randomUUID(),
+  })).toMatchObject({ status: "saved", id: initial.id });
   expect(await readMemo(memo)).toMatchObject({ work_memo: "work_memo", meeting_memo: "meeting_memo" });
+});
+
+base("동일 필드 최초 삽입 경합과 중복 요청은 한 번만 저장된다", async () => {
+  const memo = await freshAccount();
+  const attempts = ["first", "second"].map(p_value => ({
+    p_field: "work_memo", p_value, p_id: null, p_version: null, p_mutation: crypto.randomUUID(),
+  }));
+  const results = await Promise.all(attempts.map(args => saveField(memo, args)));
+  expect(results.map(result => result.status).sort()).toEqual(["conflict", "saved"]);
+  const winner = attempts[results[0].status === "saved" ? 0 : 1];
+  const row = await readMemo(memo);
+  expect(row).toMatchObject({ work_memo: winner.p_value, work_memo_mutation: winner.p_mutation });
+  expect(await saveField(memo, winner)).toMatchObject({ status: "duplicate", revision: row?.work_memo_version });
+  expect(await readMemo(memo)).toEqual(row);
+});
+
+test("격리 API에서 직접 쓰기와 다른 계정의 메모 접근을 거부한다", async ({ memo }) => {
+  const other = await freshAccount();
+  const created = await saveField(other, {
+    p_field: "work_memo", p_value: "other account", p_id: null, p_version: null, p_mutation: crypto.randomUUID(),
+  });
+  expect(created.status).toBe("saved");
+  const foreign = (await readMemo(other))!;
+  const before = await readMemo(memo);
+  const headers = { apikey: memo.anonKey, authorization: `Bearer ${memo.accessToken}`, "content-type": "application/json" };
+  const table = new URL("/rest/v1/memos", memo.supabaseUrl);
+  const own = `?user_id=eq.${memo.user.id}`;
+  const foreignPath = `?id=eq.${foreign.id}`;
+  const legacy = JSON.stringify({ user_id: memo.user.id, work_memo: "legacy" });
+  for (const [method, query, body, prefer] of [
+    ["POST", "", legacy, ""], ["POST", "?on_conflict=user_id", legacy, "resolution=merge-duplicates"],
+    ["PATCH", own, JSON.stringify({ work_memo: "legacy" }), ""],
+    ["PATCH", foreignPath, JSON.stringify({ work_memo: "foreign" }), ""],
+    ["DELETE", own, undefined, ""], ["DELETE", foreignPath, undefined, ""],
+  ] as const) {
+    const denied = await safeMemoRequest(table.href + query, { method, headers: { ...headers, prefer }, body });
+    expect(denied.status).toBe(403);
+    expect(safeMemoErrorCode(JSON.parse(denied.body))).toBe(" (42501)");
+  }
+  const read = await safeMemoRequest(table.href + foreignPath, { headers });
+  expect(read.status).toBe(200);
+  expect(JSON.parse(read.body)).toEqual([]);
+  const args = { p_field: "work_memo", p_value: "foreign", p_id: foreign.id,
+    p_version: foreign.work_memo_version, p_mutation: crypto.randomUUID() };
+  expect((await saveField(memo, args)).status).toBe("conflict");
+  const url = new URL(memoRpc, memo.supabaseUrl).href;
+  const invoke = (payload: object, authenticated = true) => safeMemoRequest(url, {
+    method: "POST", headers: authenticated ? headers : { apikey: memo.anonKey, "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  expect((await invoke({ ...args, p_user_id: other.user.id })).status).toBe(404);
+  expect((await invoke({ ...args, p_field: "user_id" })).status).toBe(400);
+  expect([401, 403]).toContain((await invoke(args, false)).status);
+  expect(await readMemo(other)).toEqual(foreign);
+  expect(await readMemo(memo)).toEqual(before);
+});
+
+for (const [status, code] of [[404, "PGRST202"], [403, "42501"], [401, "28000"]] as const) {
+  test(`RPC 미지원·권한·인증 오류 시 직접 쓰기 없이 실패 표시 및 재시도 (${status})`, async ({ page, memo }) => {
+    const textarea = await openWorkMemo(page, memo);
+    let directWrites = 0;
+    await page.route("**/rest/v1/memos?**", route => {
+      if (route.request().method() !== "GET") directWrites++;
+      return route.fallback();
+    });
+    await page.route("**/rest/v1/rpc/save_memo_field", route => route.fulfill({ status, json: { code } }));
+    await textarea.fill(memo.failedText);
+    await expect(page.getByText(/^(저장 실패|Save failed)$/)).toBeVisible();
+    await expect(page.getByText(/^(방금 저장됨 ✓|Saved ✓)$/)).toHaveCount(0);
+    await expect(textarea).toHaveValue(memo.failedText);
+    await expectStoredWorkMemo(memo, memo.originalWorkMemo ?? "");
+    expect(directWrites).toBe(0);
+    await page.unroute("**/rest/v1/rpc/save_memo_field");
+    await page.getByRole("button", { name: /^(다시 저장|Retry save)$/ }).click();
+    await expect(page.getByText(/^(방금 저장됨 ✓|Saved ✓)$/)).toBeVisible();
+    await expectStoredWorkMemo(memo, memo.failedText);
+    expect(directWrites).toBe(0);
+  });
+}
+
+test("다른 문서의 실제 계정 전환이 이전 계정의 대기 메모를 격리한다", async ({ page, context, memo }) => {
+  const editor = await openWorkMemo(page, memo);
+  const original = await readMemo(memo);
+  const other = await context.newPage();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let captured = false;
+  try {
+    await page.route("**/rest/v1/rpc/save_memo_field", async route => {
+      captured = true;
+      await gate;
+      await route.abort("failed").catch(() => {});
+    });
+    await editor.fill(memo.failedText);
+    await expect.poll(() => captured).toBe(true);
+    const foreignRead = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === memo.supabaseUrl && url.pathname === "/rest/v1/memos" &&
+        response.request().method() === "GET" && url.searchParams.has("user_id") &&
+        url.searchParams.get("user_id") !== `eq.${memo.user.id}`;
+    });
+    await workspace(other);
+    await expectSuccessfulResponse(foreignRead, "Other account memo read");
+    await expect(editor).toBeEnabled();
+    await expect(editor).not.toHaveValue(memo.failedText);
+    release();
+    expect(await readMemo(memo)).toEqual(original);
+  } finally {
+    release();
+    await other.close();
+  }
 });
 
 test("테스트 계정이 업무 메모를 저장·수정·초기화하고 새로고침 결과를 확인한다", async ({ page, memo }) => {
@@ -441,12 +542,12 @@ test("테스트 계정이 업무 메모를 저장·수정·초기화하고 새�
 
 test("업무 메모 저장 실패 시 완료 표시 없이 오류를 보여주고 다음 입력을 저장한다", async ({ page, memo }) => {
   const textarea = await openWorkMemo(page, memo);
-  await page.route("**/rest/v1/memos?**", async (route) => {
+  await page.route("**/rest/v1/rpc/save_memo_field", async (route) => {
     const request = route.request();
-    const payload = request.method() === "POST" || request.method() === "PATCH"
-      ? request.postDataJSON() as Partial<MemoRow>
+    const payload = request.method() === "POST"
+      ? request.postDataJSON() as MemoRpcArgs
       : null;
-    if (payload?.work_memo === memo.failedText) {
+    if (payload?.p_value === memo.failedText) {
       await route.fulfill({
         status: 503,
         contentType: "application/json",
@@ -497,15 +598,15 @@ for (const oldFinishesFirst of [false, true]) {
     // Capture the real conditional request before handing it to the server.
     // Its browser response is lost when the document is replaced. Replay the
     // identical request independently so the real database decides the result.
-    let oldRequest: { url: string; patch: Partial<MemoRow> } | undefined;
-    await page.route("**/rest/v1/memos?**", async route => {
+    let oldRequest: { url: string; patch: MemoRpcArgs } | undefined;
+    await page.route("**/rest/v1/rpc/save_memo_field", async route => {
       const request = route.request();
-      if (request.method() === "PATCH" && request.postDataJSON().work_memo === memo.failedText) {
+      if (request.method() === "POST" && request.postDataJSON().p_value === memo.failedText) {
         const url = new URL(request.url());
         expect(url.origin).toBe(new URL(memo.supabaseUrl).origin);
-        expect(url.searchParams.get("user_id")).toBe(`eq.${memo.user.id}`);
-        expect(url.searchParams.get("id")).toBe(`eq.${initial?.id}`);
-        expect(url.searchParams.get("work_memo_version")).toBe(initial?.work_memo_version === null ? "is.null" : `eq.${initial?.work_memo_version}`);
+        expect(request.postDataJSON().p_id).toBe(initial?.id);
+        expect(request.postDataJSON().p_version).toBe(initial?.work_memo_version);
+        expect(request.postDataJSON().p_field).toBe("work_memo");
         oldRequest = { url: request.url(), patch: request.postDataJSON() };
         await route.abort("failed");
         return;
@@ -517,7 +618,7 @@ for (const oldFinishesFirst of [false, true]) {
     const delayed = oldRequest!;
     const replayOldWrite = async () => {
       const response = await safeMemoRequest(delayed.url, {
-        method: "PATCH",
+        method: "POST",
         headers: {
           apikey: memo.anonKey,
           authorization: `Bearer ${memo.accessToken}`,
@@ -526,18 +627,18 @@ for (const oldFinishesFirst of [false, true]) {
         },
         body: JSON.stringify(delayed.patch),
       });
-      return memoResponseIds(response);
+      return memoReceipt(response);
     };
 
     await page.reload();
     await expect(textarea).toHaveValue(memo.createdText);
     let latestRequests = 0;
-    await page.route("**/rest/v1/memos?**", async route => {
+    await page.route("**/rest/v1/rpc/save_memo_field", async route => {
       const request = route.request();
-      if (request.method() === "PATCH" && request.postDataJSON().work_memo === memo.updatedText) {
+      if (request.method() === "POST" && request.postDataJSON().p_value === memo.updatedText) {
         latestRequests += 1;
         if (oldFinishesFirst && latestRequests === 1) {
-          expect(await replayOldWrite()).toEqual([initial?.id]);
+          expect(await replayOldWrite()).toMatchObject({ status: "saved", id: initial?.id });
         }
       }
       await route.fallback();
@@ -551,7 +652,7 @@ for (const oldFinishesFirst of [false, true]) {
       await page.getByRole("button", { name: /^(내 입력으로 다시 저장|Save my draft)$/ }).click();
     }
     await expect(saved).toBeVisible();
-    if (!oldFinishesFirst) expect(await replayOldWrite()).toEqual([]);
+    if (!oldFinishesFirst) expect((await replayOldWrite()).status).toBe("conflict");
     expect(latestRequests).toBe(oldFinishesFirst ? 2 : 1);
     await expectStoredWorkMemo(memo, memo.updatedText);
     await page.reload();
@@ -563,15 +664,20 @@ base("격리된 Supabase에서 실제 로그아웃·재로그인 후 지연된 �
   await workspace(page);
   const older = `local older ${crypto.randomUUID()}`;
   const latest = `local latest ${crypto.randomUUID()}`;
-  let delayed: { url: string; headers: Record<string, string>; patch: Partial<MemoRow> } | undefined;
-  // Bypass the workspace's mock REST routes only for real local memo writes.
-  await page.route("**/rest/v1/memos?**", async route => {
+  let delayed: { url: string; headers: Record<string, string>; patch: MemoRpcArgs } | undefined;
+  // Allow the real isolated memo read and RPC through the workspace mocks.
+  await page.route("**/rest/v1/memos?**", route => {
+    expect(new URL(route.request().url()).origin).toBe("http://127.0.0.1:55321");
+    expect(route.request().method()).toBe("GET");
+    return route.continue();
+  });
+  await page.route("**/rest/v1/rpc/save_memo_field", async route => {
     const request = route.request();
     const url = new URL(request.url());
     expect(url.origin).toBe("http://127.0.0.1:55321");
-    if (request.method() === "PATCH" && request.postDataJSON().work_memo === older) {
-      expect(url.searchParams.get("user_id")).toMatch(/^eq\.[0-9a-f-]{36}$/);
-      expect(url.searchParams.get("work_memo_version")).toMatch(/^eq\..+/);
+    if (request.method() === "POST" && request.postDataJSON().p_value === older) {
+      expect(request.postDataJSON().p_id).toMatch(/^[0-9a-f-]{36}$/);
+      expect(request.postDataJSON().p_version).toMatch(/^[0-9a-f-]{36}$/);
       const headers = request.headers();
       delayed = {
         url: request.url(), patch: request.postDataJSON(),
@@ -601,8 +707,8 @@ base("격리된 Supabase에서 실제 로그아웃·재로그인 후 지연된 �
   await textarea.fill(latest);
   await expect(saved).toBeVisible();
   const request = delayed!;
-  const response = await safeMemoRequest(request.url, { method: "PATCH", headers: request.headers, body: JSON.stringify(request.patch) });
-  expect(memoResponseIds(response)).toEqual([]);
+  const response = await safeMemoRequest(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(request.patch) });
+  expect(memoReceipt(response).status).toBe("conflict");
   await page.reload();
   await expect(textarea).toHaveValue(latest);
 });
@@ -636,7 +742,7 @@ test.describe("격리된 메모 동시성 검증", () => {
     await installExternalRequestMocks(secondPage);
     await secondPage.route("**/rest/v1/**", route => {
       const request = route.request();
-      return MUTATING_METHODS.has(request.method()) && new URL(request.url()).pathname !== "/rest/v1/memos"
+      return MUTATING_METHODS.has(request.method()) && new URL(request.url()).pathname !== memoRpc
         ? route.abort("blockedbyclient") : route.continue();
     });
     let release!: () => void;
@@ -646,8 +752,8 @@ test.describe("격리된 메모 동시성 검증", () => {
       await secondPage.goto("/todo");
       const second = secondPage.getByPlaceholder(/^(자유롭게 메모를 입력하세요\.\.\.|Write freely\.\.\.)$/);
       await expect(second).toHaveValue(memo.createdText);
-      await page.route("**/rest/v1/memos?**", async route => {
-        if (route.request().method() === "PATCH" && route.request().postDataJSON().work_memo === memo.failedText) {
+      await page.route("**/rest/v1/rpc/save_memo_field", async route => {
+        if (route.request().method() === "POST" && route.request().postDataJSON().p_value === memo.failedText) {
           captured = true;
           await gate;
         }
@@ -661,8 +767,18 @@ test.describe("격리된 메모 동시성 검증", () => {
       await expect(page.getByRole("button", { name: /^(내 입력으로 다시 저장|Save my draft)$/ })).toBeVisible();
       await expect(first).toHaveValue(memo.failedText);
       expect(await readMemo(memo)).toMatchObject({ work_memo: memo.updatedText });
+      const current = (await readMemo(memo))!;
+      const third = `third write ${crypto.randomUUID()}`;
+      expect((await saveField(memo, {
+        p_field: "work_memo", p_value: third, p_id: current.id,
+        p_version: current.work_memo_version, p_mutation: crypto.randomUUID(),
+      })).status).toBe("saved");
+      await page.getByRole("button", { name: /^(내 입력으로 다시 저장|Save my draft)$/ }).click();
+      await expect(page.getByText(third, { exact: true })).toBeVisible();
+      await expect(first).toHaveValue(memo.failedText);
+      expect((await readMemo(memo))?.work_memo).toBe(third);
       await page.getByRole("button", { name: /^(서버 내용 사용|Use server text)$/ }).click();
-      await expect(first).toHaveValue(memo.updatedText);
+      await expect(first).toHaveValue(third);
 
       // Both active clients now have the same row, and can edit independent fields.
       await secondPage.getByRole("button", { name: /^(회의 메모|Meeting Memo)$/ }).click();
@@ -678,34 +794,31 @@ test.describe("격리된 메모 동시성 검증", () => {
   });
 
   test("격리 PostgREST에서 동시 조건부 갱신과 중복 요청을 원자적으로 처리한다", async ({ memo }) => {
-    const { error } = await memo.supabase.from("memos").upsert({ user_id: memo.user.id, work_memo: memo.createdText }, { onConflict: "user_id" });
-    if (error) throw new Error("Concurrent memo fixture initialization failed");
+    const before = await readMemo(memo);
+    expect((await saveField(memo, {
+      p_field: "work_memo", p_value: memo.createdText, p_id: before?.id ?? null,
+      p_version: before?.work_memo_version ?? null, p_mutation: crypto.randomUUID(),
+    })).status).toBe("saved");
     const initial = (await readMemo(memo))!;
-    const patch = (field: "work_memo" | "meeting_memo", value: string, version: string | null, mutation: string) => {
-      const url = new URL("/rest/v1/memos", memo.supabaseUrl);
-      url.searchParams.set("user_id", `eq.${memo.user.id}`);
-      url.searchParams.set("id", `eq.${initial.id}`);
-      url.searchParams.set(`${field}_version`, version === null ? "is.null" : `eq.${version}`);
-      url.searchParams.set("select", "id");
-      return safeMemoRequest(url.href, { method: "PATCH", headers: {
-        apikey: memo.anonKey, authorization: `Bearer ${memo.accessToken}`, prefer: "return=representation", "content-type": "application/json",
-      }, body: JSON.stringify({ [field]: value, [`${field}_mutation`]: mutation }) }).then(memoResponseIds);
-    };
+    const patch = (field: "work_memo" | "meeting_memo", value: string, version: string | null, mutation: string) =>
+      saveField(memo, { p_field: field, p_value: value, p_id: initial.id, p_version: version, p_mutation: mutation });
     const olderId = crypto.randomUUID(), laterId = crypto.randomUUID();
     const results = await Promise.all([
       patch("work_memo", memo.failedText, initial.work_memo_version, olderId),
       patch("work_memo", memo.updatedText, initial.work_memo_version, laterId),
     ]);
-    expect(results.map(ids => ids.length).sort()).toEqual([0, 1]);
+    expect(results.map(result => result.status).sort()).toEqual(["conflict", "saved"]);
     const winner = (await readMemo(memo))!;
-    expect(winner.work_memo).toBe(results[0].length ? memo.failedText : memo.updatedText);
-    expect(await patch("work_memo", memo.failedText, initial.work_memo_version, olderId)).toEqual([]);
+    expect(winner.work_memo).toBe(results[0].status === "saved" ? memo.failedText : memo.updatedText);
+    const retry = await patch("work_memo", memo.failedText, initial.work_memo_version, olderId);
+    expect(retry.status).toBe(results[0].status === "saved" ? "duplicate" : "conflict");
+    expect((await readMemo(memo))?.work_memo_version).toBe(winner.work_memo_version);
     const meeting = `local concurrent ${crypto.randomUUID()}`;
     const separate = await Promise.all([
       patch("work_memo", memo.createdText, winner.work_memo_version, crypto.randomUUID()),
       patch("meeting_memo", meeting, winner.meeting_memo_version, crypto.randomUUID()),
     ]);
-    expect(separate.map(ids => ids.length)).toEqual([1, 1]);
+    expect(separate.map(result => result.status)).toEqual(["saved", "saved"]);
     expect(await readMemo(memo)).toMatchObject({ work_memo: memo.createdText, meeting_memo: meeting });
   });
 
@@ -717,9 +830,9 @@ test.describe("격리된 메모 동시성 검증", () => {
     let delayed: { url: string; body: string } | undefined;
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    await page.route("**/rest/v1/memos?**", async route => {
+    await page.route("**/rest/v1/rpc/save_memo_field", async route => {
       const request = route.request();
-      if (request.method() === "PATCH" && request.postDataJSON().work_memo === memo.failedText) {
+      if (request.method() === "POST" && request.postDataJSON().p_value === memo.failedText) {
         delayed = { url: request.url(), body: request.postData()! };
         await gate;
         await route.abort("failed").catch(() => {});
@@ -736,10 +849,10 @@ test.describe("격리된 메모 동시성 검증", () => {
       await textarea.fill(memo.updatedText);
       await expect(saved).toBeVisible();
       const stale = delayed!;
-      const response = await safeMemoRequest(stale.url, { method: "PATCH", body: stale.body, headers: {
+      const response = await safeMemoRequest(stale.url, { method: "POST", body: stale.body, headers: {
         apikey: memo.anonKey, authorization: `Bearer ${memo.accessToken}`, prefer: "return=representation", "content-type": "application/json",
       } });
-      expect(memoResponseIds(response)).toEqual([]);
+      expect(memoReceipt(response).status).toBe("conflict");
       expect((await readMemo(memo))?.work_memo).toBe(memo.updatedText);
     } finally { release(); }
   });
@@ -752,18 +865,19 @@ test.describe("격리된 메모 동시성 검증", () => {
     const initial = (await readMemo(memo))!;
     let captured: { url: string; body: string; mutation: string } | undefined;
     const replay = (request: { url: string; body: string }) => safeMemoRequest(request.url, {
-      method: "PATCH", body: request.body, headers: { apikey: memo.anonKey, authorization: `Bearer ${memo.accessToken}`,
+      method: "POST", body: request.body, headers: { apikey: memo.anonKey, authorization: `Bearer ${memo.accessToken}`,
         prefer: "return=representation", "content-type": "application/json" },
-    }).then(memoResponseIds);
-    await page.route("**/rest/v1/memos?**", async route => {
+    }).then(memoReceipt);
+    await page.route("**/rest/v1/rpc/save_memo_field", async route => {
       const request = route.request();
-      if (request.method() === "PATCH" && request.postDataJSON().work_memo === memo.failedText) {
+      if (request.method() === "POST" && request.postDataJSON().p_value === memo.failedText) {
         const url = new URL(request.url());
         expect(url.origin).toBe(new URL(memo.supabaseUrl).origin);
-        expect(url.searchParams.get("user_id")).toBe(`eq.${memo.user.id}`);
-        captured = { url: request.url(), body: request.postData()!, mutation: request.postDataJSON().work_memo_mutation };
+        expect(request.postDataJSON().p_id).toBe(initial.id);
+        expect(request.postDataJSON().p_version).toBe(initial.work_memo_version);
+        captured = { url: request.url(), body: request.postData()!, mutation: request.postDataJSON().p_mutation };
         // Commit the actual PostgreSQL update, then lose only its browser response.
-        expect(await replay(captured)).toEqual([initial.id]);
+        expect(await replay(captured)).toMatchObject({ status: "saved", id: initial.id });
         await route.abort("failed");
         return;
       }
@@ -777,10 +891,10 @@ test.describe("격리된 메모 동시성 검증", () => {
     expect(confirmed.work_memo_mutation).toBe(captured!.mutation);
     expect(confirmed.work_memo_version).not.toBe(initial.work_memo_version);
     expect(confirmed.work_memo_version).not.toBe(captured!.mutation);
-    expect(await replay(captured!)).toEqual([]);
+    expect(await replay(captured!)).toMatchObject({ status: "duplicate", id: initial.id, revision: confirmed.work_memo_version });
     await textarea.fill(memo.updatedText);
     await expect(saved).toBeVisible();
     expect((await readMemo(memo))?.work_memo).toBe(memo.updatedText);
-    expect(await replay(captured!)).toEqual([]);
+    expect((await replay(captured!)).status).toBe("conflict");
   });
 });

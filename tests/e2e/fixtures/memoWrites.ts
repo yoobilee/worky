@@ -18,46 +18,41 @@ export async function mockMemoWrites(
   let owner: string | undefined;
   const stamp = () => new Date(Date.UTC(2026, 8, 27) + version).toISOString();
   const completed: { patch: Patch; applied: boolean }[] = [];
+  const row = () => ({ ...memos, ...revisions, ...mutations, id, updated_at: stamp() });
   await page.route("**/rest/v1/memos?**", async route => {
     const request = route.request();
-    const params = new URL(request.url()).searchParams;
-    const userFilter = params.get("user_id");
-    const row = () => ({ ...memos, ...revisions, ...mutations, id, updated_at: stamp() });
-    if (request.method() === "GET") {
-      expect(userFilter).toMatch(/^eq\..+/);
-      owner ??= userFilter!.slice(3);
-      expect(userFilter).toBe(`eq.${owner}`);
-      return route.fulfill({ json: [row()] });
-    }
-
-    const { user_id: insertedOwner, ...payload } = request.postDataJSON();
-    const field = Object.keys(payload).find(key => !key.endsWith("_mutation"))!;
+    expect(request.method()).toBe("GET");
+    const userFilter = new URL(request.url()).searchParams.get("user_id");
+    expect(userFilter).toMatch(/^eq\..+/);
+    owner ??= userFilter!.slice(3);
+    expect(userFilter).toBe(`eq.${owner}`);
+    return route.fulfill({ json: [row()] });
+  });
+  await page.route("**/rest/v1/rpc/save_memo_field", async route => {
+    const request = route.request();
+    expect(request.method()).toBe("POST");
+    const payload = request.postDataJSON();
+    expect(Object.keys(payload).sort()).toEqual(["p_field", "p_id", "p_mutation", "p_value", "p_version"]);
+    const field = payload.p_field;
+    expect(Object.keys(memos)).toContain(field);
     const revision = `${field}_version`;
     const mutation = `${field}_mutation`;
-    const patch = { [field]: payload[field] };
-    expect(Object.keys(payload).sort()).toEqual([field, mutation].sort());
-    expect(payload[mutation]).toMatch(/^[0-9a-f-]{36}$/);
-    const conditional = request.method() === "PATCH";
-    expect(conditional ? userFilter : insertedOwner).toBe(conditional ? `eq.${owner}` : owner);
-    if (conditional) {
-      expect(params.get("id")).toBe(`eq.${id}`);
-      expect(params.get(revision)).toMatch(/^(eq\..+|is\.null)$/);
-    } else {
-      expect(request.method()).toBe("POST");
-    }
+    const patch = { [field]: payload.p_value };
+    expect(payload.p_mutation).toMatch(/^[0-9a-f-]{36}$/);
+    expect(payload.p_id).toBe(id);
+    expect(payload.p_version).toMatch(/^[0-9a-f-]{36}$/);
+    expect(Boolean(owner && request.headers().authorization)).toBe(true);
     writes.push(patch);
     const behavior = await beforeWrite?.(patch);
     if (behavior && "status" in behavior) {
       completed.push({ patch, applied: false });
       return route.fulfill(behavior);
     }
-    const applied = conditional
-      ? params.get(revision) === `eq.${revisions[revision]}`
-      : !request.headers().prefer?.includes("resolution=ignore-duplicates");
+    const applied = payload.p_version === revisions[revision] && payload.p_mutation !== mutations[mutation];
     if (applied) {
       Object.assign(memos, patch);
       revisions[revision] = crypto.randomUUID();
-      mutations[mutation] = payload[mutation];
+      mutations[mutation] = payload.p_mutation;
       version += 1;
     }
     completed.push({ patch, applied });
@@ -66,12 +61,15 @@ export async function mockMemoWrites(
       await route.abort("failed").catch(() => {});
       return;
     }
+    const duplicate = mutations[mutation] === payload.p_mutation && memos[field] === payload.p_value;
+    const response = applied || duplicate
+      ? [{ status: applied ? "saved" : "duplicate", id, revision: revisions[revision], mutation: mutations[mutation], value: memos[field] }]
+      : [{ status: "conflict", id: null, revision: null, mutation: null, value: null }];
     if (behavior && "delayResponse" in behavior) {
-      const response = applied ? [row()] : [];
       await behavior.delayResponse;
-      return route.fulfill({ status: conditional ? 200 : 201, json: response }).catch(() => {});
+      return route.fulfill({ status: 200, json: response }).catch(() => {});
     }
-    return route.fulfill({ status: conditional ? 200 : 201, json: applied ? [row()] : [] });
+    return route.fulfill({ status: 200, json: response });
   });
   return {
     completed,

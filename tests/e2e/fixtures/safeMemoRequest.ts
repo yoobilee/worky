@@ -19,7 +19,7 @@ export function safeMemoErrorCode(body: unknown): string {
   return ` (${body.code}${column ? `, missing column ${column}` : ""})`;
 }
 
-export function memoResponseIds(response: Awaited<ReturnType<typeof safeMemoRequest>>): string[] {
+export function memoReceipt(response: Awaited<ReturnType<typeof safeMemoRequest>>) {
   if (response.status < 200 || response.status >= 300) {
     let code = "";
     try { code = safeMemoErrorCode(JSON.parse(response.body)); } catch { /* no raw response data */ }
@@ -27,8 +27,14 @@ export function memoResponseIds(response: Awaited<ReturnType<typeof safeMemoRequ
   }
   try {
     const rows: unknown = JSON.parse(response.body);
-    if (!Array.isArray(rows) || rows.some(row => typeof row?.id !== "string" || !/^[0-9a-f-]{36}$/.test(row.id))) throw Error();
-    return rows.map(row => row.id);
+    if (!Array.isArray(rows) || rows.length !== 1) throw Error();
+    const row = rows[0];
+    if (row?.status === "conflict" && row.id === null && row.revision === null &&
+        row.mutation === null && row.value === null) return { status: "conflict" as const, id: null };
+    const uuid = /^[0-9a-f-]{36}$/;
+    if (!["saved", "duplicate"].includes(row?.status) || !uuid.test(row.id) ||
+        !uuid.test(row.revision) || !uuid.test(row.mutation) || typeof row.value !== "string") throw Error();
+    return { status: row.status as "saved" | "duplicate", id: row.id as string, revision: row.revision as string };
   } catch {
     throw new Error("Memo HTTP response had an invalid row representation");
   }

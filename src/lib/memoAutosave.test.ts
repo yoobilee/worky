@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
-import { fieldVersion, type MemoField, type MemoRow, type MemoVersion } from "./db/memos";
+import { fieldVersion, type MemoField, type MemoRow, type MemoVersion, type MemoWriteResult } from "./db/memos";
 import { getMemoAutosave, hasMemoAutosave, MEMO_REQUEST_TIMEOUT } from "./memoAutosave";
 
 const { getMemoRow, writeMemoField, getSession, onAuthStateChange } = vi.hoisted(() => ({
@@ -20,7 +20,7 @@ function row(userId: string, work = "existing"): MemoRow {
     work_memo_version: "w0", meeting_memo_version: "m0", personal_memo_version: "p0",
     work_memo_mutation: null, meeting_memo_mutation: null, personal_memo_mutation: null };
 }
-function session(userId: string | null) { return userId ? { user: { id: userId } } as Session : null; }
+function session(userId: string | null) { return userId ? { user: { id: userId }, access_token: "test-session" } as Session : null; }
 function emit(event: AuthChangeEvent, userId: string | null) {
   currentUser = userId;
   for (const listener of [...listeners]) listener(event, session(userId));
@@ -45,10 +45,13 @@ function remote(field: MemoField, value: string, userId = "user-a") {
   record[`${field}_mutation`] = null;
 }
 type WriteArgs = [string, MemoField, string, MemoVersion, string, AbortSignal];
-function applyWrite(userId: string, field: MemoField, value: string, base: MemoVersion, mutation: string, _signal: AbortSignal) {
+function applyWrite(userId: string, field: MemoField, value: string, base: MemoVersion, mutation: string, _signal: AbortSignal): MemoWriteResult {
   let record = rows.get(userId);
   const latest = current(userId, field);
-  if (latest.id !== base.id || latest.revision !== base.revision) return null;
+  if ((base.id === null || base.id === latest.id) && latest.mutation === mutation && latest.value === value) {
+    return { status: "duplicate", version: latest };
+  }
+  if (latest.id !== base.id || latest.revision !== base.revision) return { status: "conflict" };
   if (!record) {
     record = { id: `row-${userId}`, work_memo: "", meeting_memo: "", personal_memo: "",
       work_memo_version: null, meeting_memo_version: null, personal_memo_version: null,
@@ -58,7 +61,7 @@ function applyWrite(userId: string, field: MemoField, value: string, base: MemoV
   record[field] = value;
   record[`${field}_version`] = crypto.randomUUID();
   record[`${field}_mutation`] = mutation;
-  return fieldVersion(record, field);
+  return { status: "saved", version: fieldVersion(record, field) };
 }
 function writes() { return writeMemoField.mock.calls.map(([userId, field, value]) => [userId, field, value]); }
 const tick = (ms = 500) => vi.advanceTimersByTimeAsync(ms);
@@ -389,10 +392,10 @@ describe("memo autosave lifecycle and field conflicts", () => {
     expect(writeMemoField).toHaveBeenCalledOnce();
     expect(store.getSnapshot().work_memo.status).toBe("saved");
     const original = writeMemoField.mock.calls[0] as WriteArgs;
-    expect(applyWrite(...original)).toBeNull();
+    expect(applyWrite(...original).status).toBe("duplicate");
     store.edit("work_memo", "later", vi.fn(), store.getSnapshot().work_memo); await tick();
     expect(current("user-a", "work_memo").value).toBe("later");
-    expect(applyWrite(...original)).toBeNull();
+    expect(applyWrite(...original).status).toBe("conflict");
   });
 
   it("a stalled request does not block other fields and a late write cannot clobber the next save", async () => {

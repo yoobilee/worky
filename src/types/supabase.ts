@@ -570,6 +570,22 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      save_memo_field: {
+        Args: {
+          p_field: string
+          p_value: string
+          p_id: string | null
+          p_version: string | null
+          p_mutation: string
+        }
+        Returns: {
+          status: string
+          id: string | null
+          revision: string | null
+          mutation: string | null
+          value: string | null
+        }[]
+      }
       delete_empty_todo: {
         Args: { target_id: string }
         Returns: boolean

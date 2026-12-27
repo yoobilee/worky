@@ -9,6 +9,7 @@ import { createClient } from '@supabase/supabase-js';
 import { chromium } from '@playwright/test';
 import WebSocket from 'ws';
 import { runMemoSecurityChecks, runMemoTimestampSecurityChecks } from '../security/memo-checks.mjs';
+import { createLegacyMemo, runMemoRpcChecks } from '../security/memo-rpc-checks.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const workdir = fileURLToPath(new URL('./', import.meta.url));
@@ -74,8 +75,11 @@ function verifyMemoOutput(result, output, credentials) {
 const supabase = args => command(process.execPath, [cli, ...args, '--workdir', workdir]);
 function sql(source, label) {
   const result = spawnSync('docker', ['exec','-i',container,'psql','-X','-qAt',
-    '-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],
+    '-v','ON_ERROR_STOP=1','-v','VERBOSITY=verbose','-U','postgres','-d','postgres'],
     { input: source, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  const code = result.stderr?.match(/ERROR:\s+([0-9A-Z]{5}):/)?.[1];
+  const object = result.stderr?.match(/permission denied for (?:schema|table|function) (?:auth|public|memos|uid|save_memo_field)\b/)?.[0];
+  if (code) throw new Error(`${label} failed (SQLSTATE ${code}${object ? `, ${object}` : ''})`);
   return checked(result, label).trim();
 }
 async function requireFreePort(port) {
@@ -107,13 +111,21 @@ try {
   // documented transport for the pinned SDK on Node 20 in this runner only.
   const admin = createClient(apiUrl, status.SERVICE_ROLE_KEY,
     { auth: { persistSession: false, autoRefreshToken: false }, realtime: { transport: WebSocket } });
-  let migrationCount = 0;
-  for (const file of readdirSync(new URL('../../migrations/', import.meta.url)).filter(x=>x.endsWith('.sql')).sort()) {
+  const migrations = readdirSync(new URL('../../migrations/', import.meta.url)).filter(x=>x.endsWith('.sql')).sort();
+  const applied = new Set();
+  const apply = file => {
     sql(`BEGIN; ${read(`../../migrations/${file}`)} COMMIT;`, `migration ${file}`);
-    migrationCount++;
+    applied.add(file);
+  };
+  const pass = label => console.log(`PASS memo SQL: ${label}`);
+  let legacyUser;
+  for (const file of migrations) {
+    if (file >= '20261226000000_save_memo_field.sql') break;
+    if (file === '20261221000000_memo_monotonic_updated_at.sql' && (memoOnly || securityOnly)) {
+      legacyUser = createLegacyMemo(sql, pass);
+    }
+    apply(file);
   }
-  sql("NOTIFY pgrst, 'reload schema';", 'reload API schema');
-  console.log(`${migrationCount} migrations applied without exclusions to the local fixture.`);
   // Reuse the public demo login contract without printing its credentials or
   // copying the historical production-specific Auth ID.
   const login = read('../../../src/app/login/page.tsx');
@@ -132,11 +144,18 @@ try {
   }
   console.log('Two local Auth accounts and minimal settings created; no production rows imported.');
   if (memoOnly || securityOnly) {
-    const checks = { run: sql, pass: label => console.log(`PASS memo SQL: ${label}`), actorA: actors[0], actorB: actors[1] };
+    const checks = { run: sql, pass, actorA: actors[0], actorB: actors[1] };
     runMemoTimestampSecurityChecks(checks);
     runMemoSecurityChecks(checks);
+    const guestId = read('../../migrations/20260806000000_seed_guest_demo_data.sql')
+      .match(/auth\.users WHERE id = '([0-9a-f-]{36})'/)?.[1];
+    if (!guestId || !legacyUser) throw new Error('Missing memo upgrade fixture');
+    runMemoRpcChecks({ ...checks, apply, legacyUser, guestId });
     console.log('All isolated memo SQL security checks passed.');
   }
+  for (const file of migrations) if (!applied.has(file)) apply(file);
+  sql("NOTIFY pgrst, 'reload schema';", 'reload API schema');
+  console.log(`${applied.size} migrations applied without exclusions to the local fixture.`);
   if (!securityOnly) {
     const env = { ...process.env };
     // Override every dotenv name before Next loads .env.local, without logging or

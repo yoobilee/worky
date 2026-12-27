@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/client";
+import type { Session } from "@supabase/supabase-js";
 
 export interface MemoData {
   work_memo?: string;
@@ -51,24 +52,38 @@ export async function getMemoRow(userId: string, signal: AbortSignal): Promise<M
   return data === null ? null : checkedRow(data);
 }
 
-// Compare against the revision observed when the draft was started. The
-// mutation UUID is written atomically with the text and identifies this write.
+export type MemoWriteResult = { status: "conflict" } | { status: "saved" | "duplicate"; version: MemoVersion };
+
+export class MemoWriteError extends Error {
+  constructor(readonly reason: "auth" | "unavailable" | "invalid") {
+    super(`Memo RPC ${reason}`);
+  }
+}
+
+// The RPC derives the owner from the JWT. Pin the verified session to this
+// request so an account switch cannot redirect a first insert to a new user.
 export async function writeMemoField(
   userId: string, field: MemoField, value: string, base: MemoVersion, mutation: string, signal: AbortSignal,
-): Promise<MemoVersion | null> {
-  const table = createClient().from("memos");
-  const revision = `${field}_version` as const;
-  const patch = { [field]: value, [`${field}_mutation`]: mutation };
-  const query = base.id === null
-    ? table.upsert({ user_id: userId, ...patch }, { onConflict: "user_id", ignoreDuplicates: true })
-    : base.revision === null
-      ? table.update(patch).eq("user_id", userId).eq("id", base.id).is(revision, null)
-      : table.update(patch).eq("user_id", userId).eq("id", base.id).eq(revision, base.revision);
-  const { data, error } = await query.select(columns).abortSignal(signal);
-  if (error) throw error;
-  if (!data?.length) return null;
-  if (data.length !== 1) throw new Error("Unexpected memo write row count");
-  const result = fieldVersion(checkedRow(data[0]), field);
-  if (!result.revision || result.mutation !== mutation || result.value !== value) throw new Error("Memo write not confirmed");
-  return result;
+  session: Pick<Session, "user" | "access_token">,
+): Promise<MemoWriteResult> {
+  if (session.user.id !== userId || !session.access_token) throw new MemoWriteError("auth");
+  const { data, error, status } = await createClient().rpc("save_memo_field", {
+    p_field: field, p_value: value, p_id: base.id, p_version: base.revision, p_mutation: mutation,
+  }).setHeader("Authorization", `Bearer ${session.access_token}`).abortSignal(signal);
+  if (error) {
+    if (status === 401 || error.code === "28000") throw new MemoWriteError("auth");
+    if (status === 403 || status === 404 || error.code === "PGRST202" || error.code === "42501") {
+      throw new MemoWriteError("unavailable");
+    }
+    if (error.code === "22023") throw new MemoWriteError("invalid");
+    throw new Error("Memo request failed");
+  }
+  const result = Array.isArray(data) && data.length === 1 ? data[0] : null;
+  if (result?.status === "conflict" && result.id === null && result.revision === null &&
+      result.mutation === null && result.value === null) return { status: "conflict" };
+  if ((result?.status !== "saved" && result?.status !== "duplicate") ||
+      typeof result.id !== "string" || !result.id || (base.id !== null && result.id !== base.id) ||
+      typeof result.revision !== "string" || !result.revision || result.revision === base.revision ||
+      result.mutation !== mutation || result.value !== value) throw new MemoWriteError("invalid");
+  return { status: result.status, version: { id: result.id, revision: result.revision, mutation, value } };
 }

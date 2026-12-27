@@ -1,4 +1,4 @@
-import { fieldVersion, getMemoRow, MEMO_FIELDS, writeMemoField, type MemoField, type MemoVersion } from "./db/memos";
+import { fieldVersion, getMemoRow, MEMO_FIELDS, MemoWriteError, writeMemoField, type MemoField, type MemoVersion, type MemoWriteResult } from "./db/memos";
 import { createClient } from "@/lib/supabase/client";
 
 export type { MemoField } from "./db/memos";
@@ -65,6 +65,7 @@ async function verifySession(userId: string, signal: AbortSignal) {
   signal.throwIfAborted();
   if (data.session && data.session.user.id !== userId) throw new AccountChanged();
   if (error || !data.session) throw new Error("Memo session unavailable");
+  return data.session;
 }
 
 function sameVersion(a: MemoVersion, b: MemoVersion) {
@@ -93,11 +94,12 @@ function canFollow(base: MemoVersion, latest: MemoVersion, uncertain?: Uncertain
 async function saveField(userId: string, field: MemoField, base: MemoVersion, attempt: UncertainWrite,
   uncertain: UncertainWrite | undefined, strictBase: boolean, signal: AbortSignal): Promise<SaveResult> {
   for (let index = 0; index < 2; index += 1) {
-    await verifySession(userId, signal);
-    let written: MemoVersion | null;
+    const session = await verifySession(userId, signal);
+    let written: MemoWriteResult;
     try {
-      written = await writeMemoField(userId, field, attempt.value, base, attempt.mutation, signal);
+      written = await writeMemoField(userId, field, attempt.value, base, attempt.mutation, signal, session);
     } catch (error) {
+      if (error instanceof MemoWriteError) throw error;
       // A lost response may conceal a committed write. Confirm its UUID, never
       // resend just because the transport failed.
       signal.throwIfAborted();
@@ -109,7 +111,7 @@ async function saveField(userId: string, field: MemoField, base: MemoVersion, at
       throw error;
     }
     signal.throwIfAborted();
-    if (written) return { kind: "saved", version: written };
+    if (written.status !== "conflict") return { kind: "saved", version: written.version };
     await verifySession(userId, signal);
     const latest = fieldVersion(await getMemoRow(userId, signal), field);
     signal.throwIfAborted();
