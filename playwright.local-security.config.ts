@@ -9,7 +9,8 @@ if (process.env.WORKY_LOCAL_SECURITY_E2E !== '1' ||
 export default defineConfig({
   ...baseConfig,
   testIgnore: undefined,
-  testMatch: ['**/guest-smoke.spec.ts', '**/*-crud.spec.ts'],
+  testMatch: ['**/guest-smoke.spec.ts', '**/*-crud.spec.ts',
+    ...(process.env.WORKY_LOCAL_MEMO_E2E === '1' ? ['**/workspace-ui.spec.ts'] : [])],
   workers: 1,
   timeout: 120_000,
   reporter: './supabase/tests/e2e-stack/safe-reporter.cjs',

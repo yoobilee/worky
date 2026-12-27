@@ -28,13 +28,14 @@ export interface UserSettings {
 
 const SELECT_COLS = "sender_info, menu_settings, menu_order, help_button, job_preset, theme, sidebar_collapsed, custom_greeting, custom_field_keys, join_date, leave_standard, used_leaves, employment_type, granted_leaves";
 
-export async function getSettings(userId: string): Promise<UserSettings | null> {
+export async function getSettings(userId: string, options?: { throwOnError?: boolean }): Promise<UserSettings | null> {
   const supabase = createClient();
   const { data, error } = await supabase
     .from("user_settings")
     .select(SELECT_COLS)
     .eq("user_id", userId)
     .maybeSingle();
+  if (error && options?.throwOnError) throw error;
   if (error || !data) return null;
   return data as unknown as UserSettings;
 }

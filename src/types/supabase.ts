@@ -339,28 +339,46 @@ export type Database = {
           created_at: string | null
           id: string
           meeting_memo: string | null
+          meeting_memo_version: string | null
+          meeting_memo_mutation: string | null
           personal_memo: string | null
+          personal_memo_version: string | null
+          personal_memo_mutation: string | null
           updated_at: string | null
           user_id: string
           work_memo: string | null
+          work_memo_version: string | null
+          work_memo_mutation: string | null
         }
         Insert: {
           created_at?: string | null
           id?: string
           meeting_memo?: string | null
+          meeting_memo_version?: string | null
+          meeting_memo_mutation?: string | null
           personal_memo?: string | null
+          personal_memo_version?: string | null
+          personal_memo_mutation?: string | null
           updated_at?: string | null
           user_id: string
           work_memo?: string | null
+          work_memo_version?: string | null
+          work_memo_mutation?: string | null
         }
         Update: {
           created_at?: string | null
           id?: string
           meeting_memo?: string | null
+          meeting_memo_version?: string | null
+          meeting_memo_mutation?: string | null
           personal_memo?: string | null
+          personal_memo_version?: string | null
+          personal_memo_mutation?: string | null
           updated_at?: string | null
           user_id?: string
           work_memo?: string | null
+          work_memo_version?: string | null
+          work_memo_mutation?: string | null
         }
         Relationships: []
       }
@@ -552,6 +570,22 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      save_memo_field: {
+        Args: {
+          p_field: string
+          p_value: string
+          p_id: string | null
+          p_version: string | null
+          p_mutation: string
+        }
+        Returns: {
+          status: string
+          id: string | null
+          revision: string | null
+          mutation: string | null
+          value: string | null
+        }[]
+      }
       delete_empty_todo: {
         Args: { target_id: string }
         Returns: boolean

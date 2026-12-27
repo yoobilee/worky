@@ -23,6 +23,7 @@ import {
   MENU_LOCALE_MAP,
 } from "@/lib/menuSettings";
 import { createClient } from "@/lib/supabase/client";
+import { isAuthSessionMissingError } from "@supabase/supabase-js";
 import { getSettings, upsertSettings, type CustomGreeting } from "@/lib/db/settings";
 import WorkyFlow from "@/components/WorkyFlow";
 import { SettingsField, SettingsSwitch, SettingsStepper, SettingsConfirm } from "@/components/settings/SettingsControls";
@@ -131,6 +132,7 @@ function SettingsContent() {
   const mobileShowDetail = isSettingsSection(requestedSection);
   const [info,          setInfo]          = useState<SenderInfo>({ org: "", name: "", title: "" });
   const [hydrated,      setHydrated]      = useState(false);
+  const [loadError,     setLoadError]     = useState(false);
   const [userId,        setUserId]        = useState<string | null>(null);
   const [menuSettings,  setMenuSettings]  = useState<MenuSettings>({});
   const [jobPreset,     setJobPreset]     = useState<string | null>(null);
@@ -169,12 +171,16 @@ function SettingsContent() {
 
   useEffect(() => {
     const supabase = createClient();
-    supabase.auth.getUser().then(async ({ data }) => {
+    let active = true;
+    supabase.auth.getUser().then(async ({ data, error }) => {
+      if (!active) return;
+      if (error && !isAuthSessionMissingError(error)) throw error;
       const uid = data.user?.id ?? null;
       setUserId(uid);
 
       if (uid) {
-        const dbSettings = await getSettings(uid);
+        const dbSettings = await getSettings(uid, { throwOnError: true });
+        if (!active) return;
         if (dbSettings) {
           if (dbSettings.sender_info) {
             const si = dbSettings.sender_info as unknown as SenderInfo;
@@ -222,7 +228,10 @@ function SettingsContent() {
       setNotifPermission(getPermissionStatus());
       setNotifSettings(loadNotificationSettings());
       setHydrated(true);
+    }).catch(() => {
+      if (active) setLoadError(true);
     });
+    return () => { active = false; };
   }, []);
 
 
@@ -351,6 +360,10 @@ function SettingsContent() {
   };
   const handleRequestPermission = async () => { await requestPermission(); setNotifPermission(getPermissionStatus()); };
 
+  if (loadError) return <section className="st-load-error st-connection" role="alert">
+    <p>{t("st_load_error")}</p>
+    <button type="button" className="st-button" onClick={() => window.location.reload()}>{t("st_retry")}</button>
+  </section>;
   if (!hydrated) return <SettingsLoading />;
   const sections: { key: SettingsSection; label: TranslationKey; hint: TranslationKey; description: TranslationKey; icon: React.ElementType; group: TranslationKey }[] = [
     { key: "info", description: "info_desc", label: "settings_section_info", hint: "st_info_hint", icon: IconUser, group: "st_group_personal" },

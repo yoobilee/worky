@@ -1,5 +1,5 @@
 # Isolated local API/Auth fixture. Repository migration history is applied by
-# run-local-e2e.mjs with the two historical demo migrations explicitly excluded.
+# run-local-e2e.mjs in filename order with no exclusions.
 project_id = "worky-security-e2e"
 
 [api]
