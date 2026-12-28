@@ -8,7 +8,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 
 # Worky 공통 개발 규칙
 
-이 문서는 사람과 모든 AI 도구(ChatGPT, Claude Code, Codex CLI)가 따르는 공통 규칙의 기준이다. 도구별 지침은 각 도구의 파일(Claude Code는 `CLAUDE.md`)에만 둔다.
+이 문서는 사람과 모든 AI 도구(ChatGPT, Claude 채팅방, Claude Code, Codex CLI)가 따르는 공통 규칙의 기준이다. 도구별 지침은 각 도구의 파일(Claude Code는 `CLAUDE.md`)에만 둔다.
 
 ## 문서 지도
 
@@ -46,40 +46,50 @@ Worky는 신입사원(외국인 포함)을 위한 AI 기반 업무 보조 웹 �
 
 ## 3. 역할과 협업
 
-### 사용자 — Product Owner
+### 사용자 — 제품 책임자
 
 - 제품 방향 및 요구사항 결정
 - 작업 우선순위 결정
 - 디자인 및 기능 최종 승인
-- 운영 배포 및 주요 변경 승인
+- PR 병합, 브랜치 삭제, 릴리스, 패치 공지 및 주요 변경 최종 승인
 
-### ChatGPT — Product Designer / Technical Lead
+### ChatGPT — 제품 기획·디자인
 
 - 사용자와 공동으로 제품 기획 및 요구사항 정의
-- UI/UX 설계 및 디자인 시안 제작
+- UI/UX 설계 및 실제 디자인 시안 제작
 - HTML 프로토타입, 이미지 시안, 디자인 명세 제작
 - 디자인 시스템 및 제품 간 일관성 관리
-- 기술 방향과 작업 범위 정의
-- Claude Code 및 Codex CLI에 구현 요청 전달
-- 구현 결과, 코드 변경, 테스트 결과 리뷰
-- 전체 로드맵 및 작업 진행 상황 관리
+- 확정 시안과 구현 결과를 비교하는 디자인 검수
 
-### Claude Code / Codex CLI — Developer
+### Claude 채팅방 — 기술 설계·개발 관리
+
+- 기술 설계와 작업 범위 정의
+- 개발 작업 순서와 진행 상황 관리
+- Claude Code 및 Codex CLI에 전달할 구현 프롬프트 작성
+- 테스트, 리뷰, PR 관리
+
+### Claude Code / Codex CLI — 구현·검증
 
 - 확정된 요구사항과 디자인에 따른 구현
 - 기존 코드 분석 및 기술적 문제 해결
 - 변경 범위에 적합한 테스트 수행
 - 구현 결과 및 미해결 위험 보고
-- Git 브랜치, 커밋, PR 관리
+- 작업 브랜치, 커밋, PR 생성
+- 필요시 독립 리뷰
 - 사용 한도 또는 작업 특성에 따른 상호 교대
 
-구현 담당 AI는 기술적 개선 의견을 제시할 수 있으나, 확정된 제품 방향이나 디자인을 임의로 변경하지 않는다.
+### GitHub Actions / Vercel — 자동 검증·배포
+
+- GitHub Actions: 빌드, E2E, 리뷰 대응, 알림 (11절)
+- Vercel: `master` 병합 후 Production 배포
+
+### 확정된 디자인과 제품 정책의 변경
+
+확정된 디자인과 제품 정책은 구현 과정에서 임의로 변경하지 않는다. 기술적 제약으로 변경이 필요하면 사유와 대안을 제품·디자인 담당자(사용자, ChatGPT)에게 전달하고 결정을 기다린다.
 
 ### 독립 리뷰
 
 구현에 참여하지 않은 AI가 필요에 따라 독립 리뷰를 수행한다. 리뷰는 실제 결함, 회귀 위험, 데이터 손실, 보안 문제 및 요구사항 충족 여부에 집중한다.
-
-자동 검증은 GitHub Actions가 담당한다.
 
 ### AI 간 작업 교대
 
@@ -125,7 +135,7 @@ Calm Future로 개편하지 않은 기능 페이지에 적용 중인 기준이�
 1. 사용자와 ChatGPT가 요구사항 및 기존 화면의 문제점을 논의한다.
 2. ChatGPT가 디자인 시안 또는 프로토타입을 제작한다.
 3. 사용자의 피드백을 반영하여 디자인을 확정한다.
-4. 확정된 디자인과 구현 명세를 개발 담당 AI에 전달한다.
+4. 확정된 디자인과 구현 명세를 Claude 채팅방에 전달하고, Claude 채팅방이 구현 프롬프트로 정리해 개발 담당 AI에 전달한다.
 5. 개발 담당 AI가 구현하고 관련 검증을 수행한다.
 6. ChatGPT가 확정 시안과 구현 결과를 비교한다.
 7. 필요한 수정 및 검증을 마친 뒤 승인 절차를 진행한다.
@@ -227,7 +237,8 @@ src/
 
 - 작업 완료 후: 새 브랜치(feature/설명 또는 fix/설명)를 만들어 commit+push, PR을 오픈한다 (master에 직접 push 금지). 사용자가 커밋·push를 제한한 작업에서는 그 지시를 따른다.
 - 커밋 메시지는 한국어 제목 한 줄로 작성한다 (본문과 trailer 없음).
-- 삭제 및 파괴적 작업은 사용자 승인 후 수행한다.
+- PR 병합, 브랜치 삭제, 정식 릴리스 발행(`v*` 태그 push), 패치 공지 등록은 각각 사용자의 명시적 승인을 받은 뒤 수행한다. 그 밖의 삭제 및 파괴적 작업도 같다.
+- CI 통과, 리뷰 지적 없음, 👍 반응, Draft 해제, ready 상태는 그 자체로 병합 승인이 아니다.
 - QA 검증과 운영 반영을 구분한다.
 - 사용자 승인 범위를 벗어난 병합 및 배포를 하지 않는다.
 
@@ -241,21 +252,31 @@ src/
 
 ### 릴리스
 
-새 버전 배포 시 (master에 merge된 이후 진행): CHANGELOG.md 갱신 → PATCH_NOTES.md 갱신 (사용자 체감 변경사항만, CHANGELOG와 별도) → package.json version 갱신 → git tag vX.Y.Z → git push origin vX.Y.Z
+사용자가 릴리스를 승인한 뒤, master에 merge된 상태에서 진행한다. `v*` 태그를 push하면 `patch-announcement.yml`이 GitHub Release와 서비스 패치 공지를 바로 만들기 때문에, 태그 push가 곧 릴리스 발행이자 공지 등록이다.
 
-## 11. 자동 리뷰·병합 파이프라인
+CHANGELOG.md 갱신 → PATCH_NOTES.md 갱신 (사용자 체감 변경사항만, CHANGELOG와 별도) → package.json version 갱신 → git tag vX.Y.Z → git push origin vX.Y.Z
+
+## 11. 자동 리뷰 파이프라인과 병합 승인
 
 아래는 현재 워크플로우의 동작과 운영 지침이다. 문서를 바꾼다고 자동화 동작이 바뀌지 않는다.
 
+| 자동 실행 | 사용자의 명시적 승인 필요 |
+| --- | --- |
+| 빌드 및 E2E 테스트 | PR 최종 병합 |
+| Codex 코드 리뷰 | 브랜치 삭제 |
+| Claude 리뷰 지적사항 대응, 수정 후 재검증 | 정식 릴리스 발행 |
+| 리뷰 지연 및 실패 알림 | 패치 공지 등록 |
+| `master` 병합 후 Production 배포 | |
+
 - PR이 열리면 빌드 체크(GitHub Actions)와 Codex(chatgpt-codex-connector) 리뷰가 자동 실행됨
 - PR 생성 직후에는 항상 `gh pr comment <PR번호> --body "@codex review"`로 Codex 리뷰를 명시적으로 트리거한다. Automatic review는 draft→ready 전환이나 PR 최초 open 시점에만 걸리고, 이미 ready 상태로 바로 생성된 PR에는 안 걸릴 수 있음(PR #51에서 실측 확인됨) - 자동 트리거에 의존하지 않는다. 단, 사용자가 리뷰를 제한한 작업에서는 트리거하지 않는다
-- Codex 리뷰 후 Claude Code 에이전트(GitHub Actions)가 자동 처리: 안전하게 고칠 수 있으면 자동 수정 후 빌드 통과 시 merge, 판단이 필요하면 merge 보류하고 Slack(#worky-검증-특이사항)으로 알림
-- Codex가 지적 없이 👍 반응만 남기고 필수 검사가 성공하면 `codex-clean-reaction-automerge.yml`이 자동 병합한다. **ready 상태의 PR은 사용자 승인 없이 병합될 수 있으므로, 승인 전에 병합되면 안 되는 PR은 Draft로 유지한다** (이 워크플로우는 Draft를 건너뜀)
-- Draft는 병합되지 않지만, `claude-review-response.yml`에는 Draft 조건이 없다. Draft에서도 Codex 리뷰가 실행되면 CI 에이전트의 자동 수정·push가 발생할 수 있다
+- Codex 리뷰 후 Claude Code 에이전트(`claude-review-response.yml`)가 자동 처리한다. 안전하게 고칠 수 있으면 수정 커밋을 push하고, 판단이 필요하거나 확인하지 못했으면 Slack(#worky-검증-특이사항)으로 알린다. 지적이 없거나 해소되면(`auto_close`) #worky-activity에 "병합 승인 대기"로 알린다. **어떤 결과에서도 병합하거나 브랜치를 삭제하지 않는다**
+- 워크플로우에 병합·브랜치 삭제 경로를 다시 추가하지 않는다. `.github/tests/validate-explicit-merge-approval.mjs`가 필수 검사 `build`에서 이를 확인한다. CI 에이전트에 `Bash(gh api:*)`, `Bash(git push:*)`처럼 병합·삭제·태그 push가 가능한 명령을 허용하지 않는다
+- `claude-review-response.yml`에는 Draft 조건이 없다. Draft에서도 Codex 리뷰가 실행되면 CI 에이전트의 자동 수정·push가 발생할 수 있다
 - CI 에이전트가 PR 브랜치에 수정 커밋을 push할 수 있으므로, 로컬에서 이어 작업하기 전에 원격 변경을 먼저 가져온다
-- 하나의 PR에서 Codex 재리뷰가 2~3회를 넘어가며 계속 새로운 지적사항이 나오면(특히 매번 다른 종류가 아니라 직전 수정과 상호작용해서 생기는 후속 버그인 경우), 그 PR을 무한정 키우지 말고 일단 현재까지의 안전한 개선 상태로 merge하고, 남은 지적사항은 별도 Issue로 남겨 다음 PR에서 처음부터 차분히 다루는 방향으로 전환한다. 계속 같은 파일에서 파생되는 버그가 나올 때는 근본적인 재설계가 필요하다는 신호일 수 있으므로, 그 경우 재설계 자체를 별도 작업으로 분리한다. 이때도 9절의 병합 차단 결함과 10절의 사용자 승인 범위가 우선한다
+- 하나의 PR에서 Codex 재리뷰가 2~3회를 넘어가며 계속 새로운 지적사항이 나오면(특히 매번 다른 종류가 아니라 직전 수정과 상호작용해서 생기는 후속 버그인 경우), 그 PR을 무한정 키우지 말고 현재까지의 안전한 개선 상태에서 사용자에게 병합 승인을 요청하고, 남은 지적사항은 별도 Issue로 남겨 다음 PR에서 처음부터 차분히 다루는 방향으로 전환한다. 계속 같은 파일에서 파생되는 버그가 나올 때는 근본적인 재설계가 필요하다는 신호일 수 있으므로, 그 경우 재설계 자체를 별도 작업으로 분리한다. 이때도 9절의 병합 차단 결함과 10절의 사용자 승인 범위가 우선한다
 - 리뷰 봇이 "리뷰를 실행하지 않았다/스킵했다"는 취지의 안내만 남긴 경우는 절대 "지적사항 없음"으로 해석하지 않고 항상 사람 확인 필요로 처리 (실제 코드 검증 없이 자동 merge된 사고가 있었음 - `claude-review-response.yml`의 is_review_skipped 감지 로직 및 `review-timeout-watchdog.yml` 참고)
 - `.github/workflows/` 파일에 대한 Codex 지적은 자동 수정 대상에서 제외, 항상 Slack(#worky-검증-특이사항)으로 사람 판단 요청
 - 자동화 스크립트(GitHub Actions 등)의 조건 판단은 fail-closed 원칙 적용 - 값이 비어있거나 예상과 다르거나 처리 자체가 실패하면 항상 안전한 쪽(사람 확인 필요)으로 처리, jq의 `// 기본값`처럼 실패해도 조용히 통과되는 fail-open 패턴 금지
-- Slack 알림 전송 자체가 실패한 경우에도 자동 merge를 진행하지 않고 fail-closed로 처리 (알림 실패를 "문제없음"으로 오인하지 말 것)
+- Slack 알림 전송 자체가 실패하면 fail-closed로 처리 (알림 실패를 "문제없음"으로 오인하지 말 것)
 - merge가 일어나면 항상 #worky-activity에 요약 알림, 발견된 결함은 #worky-issues에 기록

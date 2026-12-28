@@ -11,6 +11,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - run: node .github/tests/validate-explicit-merge-approval.mjs
       - run: npm ci
       - run: npm run test:unit
       - run: npm run build
