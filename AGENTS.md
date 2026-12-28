@@ -264,16 +264,17 @@ CHANGELOG.md 갱신 → PATCH_NOTES.md 갱신 (사용자 체감 변경사항만,
 | --- | --- |
 | 빌드 및 E2E 테스트 | PR 최종 병합 |
 | Codex 코드 리뷰 | 브랜치 삭제 |
-| Claude 리뷰 지적사항 대응, 수정 후 재검증 | 정식 릴리스 발행 |
+| Claude 리뷰 읽기 전용 분석 (자동 수정·재검증은 2차 복구 전까지 중단) | 정식 릴리스 발행 |
 | 리뷰 지연 및 실패 알림 | 패치 공지 등록 |
 | `master` 병합 후 Production 배포 | |
 
 - PR이 열리면 빌드 체크(GitHub Actions)와 Codex(chatgpt-codex-connector) 리뷰가 자동 실행됨
 - PR 생성 직후에는 항상 `gh pr comment <PR번호> --body "@codex review"`로 Codex 리뷰를 명시적으로 트리거한다. Automatic review는 draft→ready 전환이나 PR 최초 open 시점에만 걸리고, 이미 ready 상태로 바로 생성된 PR에는 안 걸릴 수 있음(PR #51에서 실측 확인됨) - 자동 트리거에 의존하지 않는다. 단, 사용자가 리뷰를 제한한 작업에서는 트리거하지 않는다
-- Codex 리뷰 후 Claude Code 에이전트(`claude-review-response.yml`)가 자동 처리한다. 안전하게 고칠 수 있으면 수정 커밋을 push하고, 판단이 필요하거나 확인하지 못했으면 Slack(#worky-검증-특이사항)으로 알린다. 지적이 없거나 해소되면(`auto_close`) #worky-activity에 "병합 승인 대기"로 알린다. **어떤 결과에서도 병합하거나 브랜치를 삭제하지 않는다**
+- Codex 리뷰 후 `codex-review-analysis.yml`이 결과를 읽기 전용으로 분석해 Slack으로 알린다. 지적이 있거나 결과를 확정하지 못하면 #worky-검증-특이사항, Codex가 지적을 남기지 않았으면 #worky-activity로 보낸다. **코드 수정, push, 병합, 브랜치 삭제, 이슈 등록을 하지 않으며, 어떤 알림도 병합 승인이 아니다**. 지적 대응은 로컬 에이전트로 한다
+- `codex-review-analysis.yml`의 분석 job에는 읽기 전용 `GITHUB_TOKEN`과 Claude 인증만, 알림 job에는 Slack webhook만 전달한다. `.github/tests/validate-codex-review-analysis.mjs`가 필수 검사 `build`에서 확인한다
+- `claude-review-response.yml`(자동 수정)은 2026-12-29에 수동 비활성화했다. #176 이전 실행을 재실행하면 옛 병합 코드가 돌 수 있으므로 **2027-01-28 전에는 다시 활성화하지 않는다**. 이후에도 권한 분리(#179) 전에는 활성화하지 않는다
 - 워크플로우에 병합·브랜치 삭제 경로를 다시 추가하지 않는다. `.github/tests/validate-explicit-merge-approval.mjs`가 필수 검사 `build`에서 이를 확인한다. CI 에이전트에 `Bash(gh api:*)`, `Bash(git push:*)`처럼 병합·삭제·태그 push가 가능한 명령을 허용하지 않는다
-- `claude-review-response.yml`에는 Draft 조건이 없다. Draft에서도 Codex 리뷰가 실행되면 CI 에이전트의 자동 수정·push가 발생할 수 있다
-- CI 에이전트가 PR 브랜치에 수정 커밋을 push할 수 있으므로, 로컬에서 이어 작업하기 전에 원격 변경을 먼저 가져온다
+- 리뷰 분석은 Draft에서도 Codex 리뷰가 실행되면 동작한다
 - 하나의 PR에서 Codex 재리뷰가 2~3회를 넘어가며 계속 새로운 지적사항이 나오면(특히 매번 다른 종류가 아니라 직전 수정과 상호작용해서 생기는 후속 버그인 경우), 그 PR을 무한정 키우지 말고 현재까지의 안전한 개선 상태에서 사용자에게 병합 승인을 요청하고, 남은 지적사항은 별도 Issue로 남겨 다음 PR에서 처음부터 차분히 다루는 방향으로 전환한다. 계속 같은 파일에서 파생되는 버그가 나올 때는 근본적인 재설계가 필요하다는 신호일 수 있으므로, 그 경우 재설계 자체를 별도 작업으로 분리한다. 이때도 9절의 병합 차단 결함과 10절의 사용자 승인 범위가 우선한다
 - 리뷰 봇이 "리뷰를 실행하지 않았다/스킵했다"는 취지의 안내만 남긴 경우는 절대 "지적사항 없음"으로 해석하지 않고 항상 사람 확인 필요로 처리 (실제 코드 검증 없이 자동 merge된 사고가 있었음 - `claude-review-response.yml`의 is_review_skipped 감지 로직 및 `review-timeout-watchdog.yml` 참고)
 - `.github/workflows/` 파일에 대한 Codex 지적은 자동 수정 대상에서 제외, 항상 Slack(#worky-검증-특이사항)으로 사람 판단 요청
