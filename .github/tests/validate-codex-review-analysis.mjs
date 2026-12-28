@@ -96,11 +96,11 @@ const mutations = [
   ["최상위 권한 제거", (s) => s.replace("\npermissions: {}\n", "\n")],
   ["GH_PAT 사용", (s) => s.replace("github_token: ${{ secrets.GITHUB_TOKEN }}", "github_token: ${{ secrets.GH_PAT }}")],
   ["github_token 생략", (s) => s.replace("          github_token: ${{ secrets.GITHUB_TOKEN }}\n", "")],
-  ["분석 스텝에 Slack Secret", (s) => s.replace('          EVIDENCE_WAIT: "20"', '          EVIDENCE_WAIT: "20"\n          HOOK: ${{ secrets.SLACK_ACTIVITY_WEBHOOK_URL }}')],
-  ["분석 스텝에 Supabase Secret", (s) => s.replace('          EVIDENCE_WAIT: "20"', '          EVIDENCE_WAIT: "20"\n          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}')],
+  ["분석 스텝에 Slack Secret", (s) => s.replace('          RESULT_WAIT: "20"', '          RESULT_WAIT: "20"\n          HOOK: ${{ secrets.SLACK_ACTIVITY_WEBHOOK_URL }}')],
+  ["분석 스텝에 Supabase Secret", (s) => s.replace('          RESULT_WAIT: "20"', '          RESULT_WAIT: "20"\n          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}')],
   ["최상위 env에 Secret", (s) => s.replace("\npermissions: {}\n", "\npermissions: {}\nenv:\n  HOOK: ${{ secrets.SLACK_ACTIVITY_WEBHOOK_URL }}\n")],
-  ["Secret 전체 전달", (s) => s.replace('          EVIDENCE_WAIT: "20"', '          EVIDENCE_WAIT: "20"\n          ALL: ${{ toJSON(secrets) }}')],
-  ["동적 Secret 접근", (s) => s.replace('          EVIDENCE_WAIT: "20"', "          EVIDENCE_WAIT: \"20\"\n          KEY: ${{ secrets['GH_PAT'] }}")],
+  ["Secret 전체 전달", (s) => s.replace('          RESULT_WAIT: "20"', '          RESULT_WAIT: "20"\n          ALL: ${{ toJSON(secrets) }}')],
+  ["동적 Secret 접근", (s) => s.replace('          RESULT_WAIT: "20"', "          RESULT_WAIT: \"20\"\n          KEY: ${{ secrets['GH_PAT'] }}")],
   ["Bash 도구 허용", (s) => s.replaceAll('"Read,Grep,Glob"', '"Read,Grep,Glob,Bash(git push:*)"')],
   ["편집 도구 허용", (s) => s.replace('--tools "Read,Grep,Glob"', '--tools "Read,Grep,Glob,Edit"')],
   ["restricted 제거", (s) => s.replace("            --restricted\n", "")],
@@ -141,7 +141,6 @@ const notify = script("Slack 알림");
 const HEAD = "a".repeat(40);
 const OLD = "b".repeat(40);
 const REPO = "yoobilee/worky";
-const T0 = "2026-12-29T00:00:00Z";
 const T1 = "2026-12-29T01:00:00Z";
 
 const work = mkdtempSync(join(tmpdir(), "codex-review-"));
@@ -181,7 +180,7 @@ function run(source, env) {
   const result = spawnSync("bash", ["-c", source], {
     encoding: "utf8",
     cwd: work,
-    env: { PATH: work + delimiter + process.env.PATH, HOME: work, RUNNER_TEMP: work, GITHUB_OUTPUT: output, SENT: sent, ROUTES: join(work, "routes.json"), REPO, EVIDENCE_WAIT: "0", ...env },
+    env: { PATH: work + delimiter + process.env.PATH, HOME: work, RUNNER_TEMP: work, GITHUB_OUTPUT: output, SENT: sent, ROUTES: join(work, "routes.json"), REPO, RESULT_WAIT: "0", ...env },
   });
   const outputs = Object.fromEntries(readFileSync(output, "utf8").split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
   return { code: result.status, log: result.stdout + result.stderr, outputs, sent: existsSync(sent) ? JSON.parse(readFileSync(sent, "utf8")) : null };
@@ -198,10 +197,8 @@ const review = (body, comments, extra = {}) => runCollect({
 }, { EVENT_NAME: "pull_request_review", REVIEW_ID: "50" });
 const comment = (body, routes = {}, extra = {}) => runCollect({
   [`repos/${REPO}/issues/comments/60`]: { user: bot, body, updated_at: T1, ...extra },
-  [`repos/${REPO}/commits/${HEAD}`]: { commit: { committer: { date: T0 } } },
   [`repos/${REPO}/pulls/7/reviews`]: [],
   [`repos/${REPO}/issues/7/comments`]: [],
-  [`repos/${REPO}/issues/7/reactions`]: [],
   ...routes,
 }, { EVENT_NAME: "issue_comment", COMMENT_ID: "60", COMMENT_UPDATED_AT: T1 });
 const decided = (result, expected) => {
@@ -212,8 +209,16 @@ const decided = (result, expected) => {
 
 const badge = (level) => `**<sub><sub>![P${level} Badge](https://img.shields.io/badge/P${level}-orange?style=flat)</sub></sub> 지적**`;
 const inline = (level, extra = {}) => ({ pull_request_review_id: 50, user: bot, path: "src/a.ts", line: 3, body: badge(level), ...extra });
-const summary = (status, sha = HEAD.slice(0, 7)) => `<details><summary><b>Codex Review Summary</b>: ${status}</summary>\n\n| Code Review | ${status} | \`${sha}\` |\n</details>`;
-const clean = (sha = HEAD.slice(0, 10)) => `Codex Review: Didn't find any major issues. Nice work!\n\n**Reviewed commit:** \`${sha}\``;
+// 실제 Codex 댓글 형식(PR #171, #176, #182에서 확인)
+const card = (code = {}, security = {}) => [
+  "<!-- codex-pull-request-review-summary -->",
+  `<!-- codex-review-state:v1 ${JSON.stringify({
+    code_review: { commit_sha: HEAD, has_any_findings: false, has_unresolved_findings: false, status: "completed", ...code },
+    security_review: { commit_sha: null, has_any_findings: null, has_unresolved_findings: null, status: null, ...security },
+  })} -->`,
+  "", "<details>", "<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>", "", "</details>",
+].join("\n");
+const clean = (sha = HEAD.slice(0, 10)) => `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. Nice work!\n\n**Reviewed commit:** \`${sha}\``;
 
 try {
   assert.equal(spawnSync("jq", ["--version"]).status, 0, "jq가 필요합니다");
@@ -240,19 +245,23 @@ try {
   decided(comment(clean(), { [`repos/${REPO}/pulls/7`]: pull({ head: { sha: HEAD, repo: { full_name: "attacker/worky" } } }) }), "skip:fork");
   decided(comment(clean(), { [`repos/${REPO}/pulls/7`]: pull({ head: { sha: HEAD, repo: null } }) }), "skip:fork");
 
+  decided(comment(`인용: ${clean()}`), "notify:unknown_comment");
+
   // 상태 카드
-  const reaction = (extra) => ({ [`repos/${REPO}/issues/7/reactions`]: [{ user: bot, content: "+1", created_at: T1, ...extra }] });
-  decided(comment(summary("👀 In progress")), "skip:in_progress");
-  decided(comment(summary("❌ Failed")), "notify:unknown_summary");
-  decided(comment(summary("✅ Completed", OLD.slice(0, 7))), "notify:stale");
-  decided(comment(summary("✅ Completed")), "notify:no_evidence");
-  decided(comment(summary("✅ Completed"), reaction()), "notify:clean");
-  decided(comment(summary("✅ Completed"), reaction({ user: { login: "yoobilee" } })), "notify:no_evidence");
-  decided(comment(summary("✅ Completed"), reaction({ created_at: "2026-12-28T00:00:00Z" })), "notify:no_evidence");
-  decided(comment(summary("✅ Completed"), reaction({ content: "eyes" })), "notify:no_evidence");
-  decided(comment(summary("✅ Completed"), { ...reaction(), [`repos/${REPO}/pulls/7/reviews`]: [{ user: bot, commit_id: HEAD }] }), "skip:handled_by_review");
-  decided(comment(summary("✅ Completed"), { [`repos/${REPO}/issues/7/comments`]: [{ user: bot, body: clean() }] }), "skip:handled_by_comment");
-  decided(comment(summary("✅ Completed"), { [`repos/${REPO}/issues/7/comments`]: [{ user: { login: "attacker" }, body: clean() }] }), "notify:no_evidence");
+  const thumbsUp = { [`repos/${REPO}/issues/7/reactions`]: [{ user: bot, content: "+1", created_at: T1 }] };
+  decided(comment(card()), "notify:clean");
+  decided(comment(card({ status: "in_progress", has_any_findings: null })), "skip:in_progress");
+  decided(comment(card({ status: "failed" })), "notify:unknown_summary");
+  decided(comment(card({ status: null })), "notify:unknown_summary");
+  decided(comment("<summary>Codex Review Summary: ✅ Completed</summary>"), "notify:unknown_summary");
+  decided(comment(card({ commit_sha: OLD })), "notify:stale");
+  decided(comment(card({ commit_sha: null })), "notify:stale");
+  for (const value of [true, null, "false"]) decided(comment(card({ has_any_findings: value }), thumbsUp), "notify:no_evidence");
+  decided(comment(card({}, { status: "completed", has_any_findings: true })), "notify:no_evidence");
+  decided(comment(card({ has_any_findings: true }), { [`repos/${REPO}/pulls/7/reviews`]: [{ user: bot, commit_id: HEAD }] }), "skip:handled_by_review");
+  decided(comment(card({ has_any_findings: true }), { [`repos/${REPO}/pulls/7/reviews`]: [{ user: bot, commit_id: OLD }] }), "notify:no_evidence");
+  decided(comment(card(), { [`repos/${REPO}/issues/7/comments`]: [{ user: bot, body: clean() }] }), "skip:handled_by_comment");
+  decided(comment(card({ has_any_findings: null }), { [`repos/${REPO}/issues/7/comments`]: [{ user: { login: "attacker" }, body: clean() }] }), "notify:no_evidence");
 
   // 제목의 셸 문법과 출력 위조
   r = decided(comment(clean(), { [`repos/${REPO}/pulls/7`]: pull({ title: "$(touch pwned) `touch pwned`\ndecision=skip" }) }), "notify:clean");
@@ -263,7 +272,7 @@ try {
   const finding = (extra = {}) => ({ location: "src/a.ts:3", problem: "문제", assessment: "valid", reason: "근거", recommendation: "조치", ...extra });
   const runFinalize = (value, env = {}, head = HEAD) => {
     writeFileSync(join(work, "routes.json"), JSON.stringify(head ? { [`repos/${REPO}/pulls/7`]: pull({ head: { sha: head } }) } : {}));
-    const result = run(finalize, { NUMBER: "7", REVIEWED_SHA: HEAD, INLINE_COUNT: "1", CLAUDE_OUTCOME: "success", STRUCTURED_OUTPUT: typeof value === "string" ? value : JSON.stringify(value), ...env });
+    const result = run(finalize, { NUMBER: "7", REVIEWED_SHA: HEAD, INLINE_COUNT: "1", CLAUDE_OUTCOME: "success", EXECUTION_FILE: "", STRUCTURED_OUTPUT: typeof value === "string" ? value : JSON.stringify(value), ...env });
     assert.equal(result.code, 0, result.log);
     return JSON.parse(result.outputs.report);
   };
@@ -280,6 +289,15 @@ try {
     ["지적을 없다고 보고", { verdict: "no_findings", summary: "", findings: [] }, {}],
     ["지적 누락", good, { INLINE_COUNT: "2" }],
   ]) assert.equal(runFinalize(value, env).state, "failed", `통과하면 안 됩니다: ${name}`);
+
+  // 실패 원인: 상태 코드만 옮기고 원문은 남기지 않는다.
+  const execution = join(work, "execution.json");
+  for (const [code, expected] of [[401, /인증 실패\(HTTP 401\)/], [429, /한도 초과/], [null, /실행 실패/]]) {
+    writeFileSync(execution, JSON.stringify([{ type: "system" }, { type: "result", api_error_status: code, result: "원문 오류" }]));
+    const report = runFinalize("", { CLAUDE_OUTCOME: "failure", EXECUTION_FILE: execution });
+    assert.match(report.reason, expected);
+    assert.doesNotMatch(report.reason, /원문 오류/);
+  }
 
   // 알림
   const ACTIVITY = "https://hooks.slack.com/activity";
@@ -299,6 +317,21 @@ try {
   sentTo(runNotify({ RESULT: "failure", TITLE: "", HEAD_SHA: "", REVIEWED_SHA: "" }), EXCEPTION);
   sentTo(runNotify({ RESULT: "cancelled", DECISION: "notify", STATUS: "clean" }), EXCEPTION);
   const analyzed = { DECISION: "analyze", STATUS: "review", INLINE_COUNT: "1", SEVERITY: "P1" };
+  // 분석 결과가 실제로 알림에 담기는지 확인한다(기본 문구로 대체되면 실패).
+  const delivered = (report) => {
+    const result = runNotify({ ...analyzed, REPORT: JSON.stringify(report) });
+    const text = sentTo(result, EXCEPTION).blocks.map((block) => block.text.text).join("\n");
+    assert.doesNotMatch(result.log + text, /jq:|읽지 못했습니다/, result.log + text);
+    return text;
+  };
+  const names = { valid: "타당", unclear: "판단 불가", invalid: "타당하지 않음" };
+  let text = delivered(runFinalize({ ...good, findings: Object.keys(names).map((assessment) => finding({ assessment })) }));
+  for (const name of Object.values(names)) assert.ok(text.includes(`• [${name}] src/a.ts:3\n문제\n근거: 근거\n권장: 조치`), text);
+  assert.ok(text.includes("인라인 지적 1건, 최고 심각도 P1") && text.includes("요약") && !text.includes("현재 HEAD와 다르거나"), text);
+  assert.match(delivered(runFinalize(good, {}, OLD)), /현재 HEAD와 다르거나/);
+  assert.match(delivered(runFinalize({ ...good, verdict: "incomplete" })), /완전하지 않습니다/);
+  assert.match(delivered(runFinalize("", { CLAUDE_OUTCOME: "failure" })), /자동 분석 실패: 분석 에이전트 실행 실패/);
+  assert.match(delivered(runFinalize({ ...good, findings: Array.from({ length: 12 }, () => finding({ problem: "a", reason: "b", recommendation: "c" })) })), /외 2건/);
   sentTo(runNotify({ ...analyzed, REPORT: "" }), EXCEPTION);
   sentTo(runNotify({ ...analyzed, REPORT: JSON.stringify({ state: "failed", reason: "실패", head_changed: false }) }), EXCEPTION);
   const long = { verdict: "findings", summary: "가".repeat(5000), findings: Array.from({ length: 30 }, () => finding({ problem: "나".repeat(1000) })) };
@@ -307,6 +340,7 @@ try {
   // 외부 텍스트: 멘션·링크 서식은 plain_text로만, 인증값 형태는 가린다.
   const hostile = "<!channel> <https://evil.example|클릭> sk-ant-oat01-AAAAAAAAAAAAAAAA ghs_BBBBBBBBBBBBBBBBBBBB";
   const body = sentTo(runNotify({ ...analyzed, TITLE: "<!channel> $(touch pwned)", REPORT: JSON.stringify(runFinalize({ ...good, summary: hostile })) }), EXCEPTION);
+  assert.match(JSON.stringify(body), /클릭.*\[가림\]/, "분석 요약이 알림에 담기지 않았습니다");
   const mrkdwn = [body.text, ...body.blocks.filter((block) => block.text.type !== "plain_text").map((block) => block.text.text)].join("\n");
   assert.doesNotMatch(mrkdwn, /<!|evil/, "외부 텍스트가 mrkdwn으로 전달됐습니다");
   assert.doesNotMatch(JSON.stringify(body), /AAAAAAAA|BBBBBBBB/, "인증값 형태의 문자열이 남았습니다");
