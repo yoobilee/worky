@@ -19,7 +19,7 @@ const original = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 
 // 워크플로우 전체의 지문. 아래 개별 검사가 예상하지 못한 변경도 그냥 통과하지 못하게 한다.
 // 워크플로우를 바꾸면 권한, Secret, 실행 명령을 다시 검토한 뒤 이 값을 갱신한다.
-const REVIEWED_SHA256 = "8f526fd19b1237195880569cf07f062b9f60245d90d1a004954ded1700df5659";
+const REVIEWED_SHA256 = "954dd22c8433eb8e39adaa47043afa1d5fe5298ea752f533e1ab7b8299ef82b0";
 
 // 허용하는 식과 if 조건의 전체 목록. 여기 없는 것은 표기(대소문자, 괄호 등)와 관계없이 거부한다.
 const EVENT_NUMBER = "github.event.pull_request.number || github.event.issue.number";
@@ -253,12 +253,17 @@ const review = (body, comments, extra = {}) => runCollect({
   [`repos/${REPO}/pulls/7/reviews/50`]: { user: bot, body, commit_id: HEAD, ...extra },
   [`repos/${REPO}/pulls/7/comments`]: comments,
 }, { EVENT_NAME: "pull_request_review", REVIEW_ID: "50" });
-const comment = (body, routes = {}, extra = {}) => runCollect({
-  [`repos/${REPO}/issues/comments/60`]: { user: bot, body, updated_at: T1, ...extra },
-  [`repos/${REPO}/pulls/7/reviews`]: [],
-  [`repos/${REPO}/issues/7/comments`]: [],
-  ...routes,
-}, { EVENT_NAME: "issue_comment", COMMENT_ID: "60", COMMENT_UPDATED_AT: T1 });
+// body는 이벤트 시점의 본문, live는 처리할 때 API가 돌려주는 최신 댓글이다.
+const comment = (body, routes = {}, live = {}, author = bot) => {
+  const eventFile = join(work, "event.json");
+  writeFileSync(eventFile, JSON.stringify({ comment: { user: author, body, updated_at: T1 } }));
+  return runCollect({
+    [`repos/${REPO}/issues/comments/60`]: { user: bot, body, updated_at: T1, ...live },
+    [`repos/${REPO}/pulls/7/reviews`]: [],
+    [`repos/${REPO}/issues/7/comments`]: [],
+    ...routes,
+  }, { EVENT_NAME: "issue_comment", COMMENT_ID: "60", COMMENT_UPDATED_AT: T1, GITHUB_EVENT_PATH: eventFile });
+};
 const decided = (result, expected) => {
   assert.equal(result.code, 0, result.log);
   assert.equal(`${result.outputs.decision}:${result.outputs.status}`, expected, result.log);
@@ -302,9 +307,11 @@ try {
   const withCard = (...args) => ({ [commentsPath]: [{ user: bot, body: card(...args) }, { user: bot, body: clean() }] });
   const secure = { commit_sha: HEAD, has_any_findings: false, has_unresolved_findings: false, status: "completed" };
 
-  // 댓글: 어떤 경우에도 clean을 확정하지 않는다. 같은 커밋의 카드가 알릴 때만 건너뛴다.
+  // 댓글: 어떤 경우에도 clean을 확정하지 않는다. 같은 커밋의 완료된 카드가 있을 때만 건너뛴다.
   decided(comment(clean(), withCard()), "skip:handled_by_card");
-  decided(comment(clean(), withCard({ status: "running", has_any_findings: null, has_unresolved_findings: null })), "skip:handled_by_card");
+  decided(comment(clean(), withCard({}, secure)), "skip:handled_by_card");
+  decided(comment(clean(), withCard({ status: "running", has_any_findings: null, has_unresolved_findings: null })), "notify:unlinked_clean");
+  decided(comment(clean(), withCard({ has_any_findings: true }, { ...secure, status: "running" })), "notify:unlinked_clean");
   decided(comment(clean()), "notify:unlinked_clean");
   decided(comment(clean(), withCard({ commit_sha: OLD })), "notify:unlinked_clean");
   decided(comment(clean(), withCard({ status: "failed" })), "notify:unlinked_clean");
@@ -318,8 +325,7 @@ try {
   decided(comment("You have reached your Codex usage limits for code reviews."), "notify:review_skipped");
   decided(comment("To use Codex here, create an environment."), "notify:unknown_comment");
   decided(comment(`인용: ${clean()}`, withCard()), "notify:unknown_comment");
-  decided(comment(clean(), {}, { updated_at: "2026-12-29T02:00:00Z" }), "skip:superseded");
-  assert.notEqual(comment(clean(), {}, { user: { login: "attacker" } }).code, 0, "다른 작성자의 댓글을 처리했습니다");
+  assert.notEqual(comment(clean(), {}, {}, { login: "attacker" }).code, 0, "다른 작성자의 댓글을 처리했습니다");
   decided(comment(card(), { [`repos/${REPO}/pulls/7`]: pull({ head: { sha: HEAD, repo: { full_name: "attacker/worky" } } }) }), "skip:fork");
   decided(comment(card(), { [`repos/${REPO}/pulls/7`]: pull({ head: { sha: HEAD, repo: null } }) }), "skip:fork");
 
@@ -356,20 +362,26 @@ try {
   decided(comment(card({}, { ...secure, commit_sha: OLD })), "notify:stale");
   decided(comment(card({ commit_sha: OLD, has_any_findings: true })), "notify:stale");
 
-  // 지적: 이번 리뷰가 확인될 때만 리뷰 이벤트에 맡긴다. 이전 결과가 새 지적을 가리면 안 된다.
+  // 지적 카드는 항상 알린다. 같은 커밋의 다른 리뷰가 아무리 가까워도 생략하지 않는다.
   const found = card({ has_any_findings: true, has_unresolved_findings: true });
-  decided(comment(found, { [reviewsPath]: [submitted(JUST_BEFORE)] }), "skip:handled_by_review");
-  decided(comment(found, { [reviewsPath]: [submitted(EARLIER), submitted(JUST_BEFORE)] }), "skip:handled_by_review");
   decided(comment(found), "notify:findings");
-  decided(comment(found, { [reviewsPath]: [submitted(EARLIER)] }), "notify:findings");
+  decided(comment(found, { [reviewsPath]: [submitted(JUST_BEFORE)] }), "notify:findings");
+  decided(comment(card({}, { ...secure, has_any_findings: true }), { [reviewsPath]: [submitted(JUST_BEFORE, { body: "Review skipped: rate limit" })] }), "notify:findings");
   decided(comment(found, { [commentsPath]: [{ user: bot, body: clean() }] }), "notify:findings");
-  decided(comment(found, { [reviewsPath]: [submitted(JUST_BEFORE, { commit_id: OLD })] }), "notify:findings");
-  decided(comment(found, { [reviewsPath]: [submitted(JUST_BEFORE, { user: { login: "attacker" } })] }), "notify:findings");
-  for (const mergeable of [false, null]) {
-    decided(comment(found, { [reviewsPath]: [submitted(JUST_BEFORE)], [`repos/${REPO}/pulls/7`]: pull({ mergeable }) }), "notify:findings");
-  }
-  decided(comment(card({}, { ...secure, has_any_findings: true })), "notify:findings");
   decided(comment(card({ has_unresolved_findings: true })), "notify:findings");
+  // 다른 리뷰가 진행 중이어도 실패와 지적은 가려지지 않는다.
+  decided(comment(card({ status: "running" }, { ...secure, status: "failed" })), "notify:unknown_summary");
+  decided(comment(card({ status: "failed" }, { ...secure, status: "running" })), "notify:unknown_summary");
+  decided(comment(card({ has_any_findings: true }, { ...secure, status: "running" })), "notify:findings");
+  decided(comment(card({ status: "running" }, { ...secure, has_any_findings: true })), "notify:findings");
+  decided(comment(card({ has_any_findings: null }, { ...secure, status: "running" })), "notify:unknown_summary");
+  // 늦게 처리되는 이벤트도 그 시점의 실패와 지적을 알린다. 오래된 "지적 없음"만 생략한다.
+  const later = { updated_at: "2026-12-29T02:00:00Z", body: card() };
+  decided(comment(card({ status: "failed" }), {}, later), "notify:unknown_summary");
+  decided(comment(found, {}, later), "notify:findings");
+  decided(comment("Review skipped: rate limit", {}, later), "notify:review_skipped");
+  decided(comment(card(), {}, later), "skip:superseded");
+  assert.notEqual(comment(card(), { [`repos/${REPO}/issues/comments/60`]: undefined }).code, 0, "최신 카드 조회 실패가 통과했습니다");
   // 카드는 지적 없음인데 같은 커밋에 Codex 리뷰가 있으면 충돌
   for (const time of [EARLIER, JUST_BEFORE]) decided(comment(card(), { [reviewsPath]: [submitted(time)] }), "notify:conflict");
   decided(comment(card(), { [reviewsPath]: [submitted(EARLIER, { commit_id: OLD })] }), "notify:clean");
