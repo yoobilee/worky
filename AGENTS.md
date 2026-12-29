@@ -270,7 +270,7 @@ CHANGELOG.md 갱신 → PATCH_NOTES.md 갱신 (사용자 체감 변경사항만,
 
 - PR이 열리면 빌드 체크(GitHub Actions)와 Codex(chatgpt-codex-connector) 리뷰가 자동 실행됨
 - PR 생성 직후에는 항상 `gh pr comment <PR번호> --body "@codex review"`로 Codex 리뷰를 명시적으로 트리거한다. Automatic review는 draft→ready 전환이나 PR 최초 open 시점에만 걸리고, 이미 ready 상태로 바로 생성된 PR에는 안 걸릴 수 있음(PR #51에서 실측 확인됨) - 자동 트리거에 의존하지 않는다. 단, 사용자가 리뷰를 제한한 작업에서는 트리거하지 않는다
-- Codex 리뷰 후 `codex-review-analysis.yml`이 결과를 읽기 전용으로 분석해 Slack으로 알린다. 지적이 있거나 결과를 확정하지 못하면 #worky-검증-특이사항, Codex가 지적을 남기지 않았으면 #worky-activity로 보낸다. **코드 수정, push, 병합, 브랜치 삭제, 이슈 등록을 하지 않으며, 어떤 알림도 병합 승인이 아니다**. 지적 대응은 로컬 에이전트로 한다
+- Codex 리뷰 후 `codex-review-analysis.yml`이 결과를 읽기 전용으로 분석해 Slack으로 알린다. 지적이 있거나 결과를 확정하지 못하면 #worky-검증-특이사항으로 보낸다. 지적이 없으면 알리지 않으므로, 알림이 없다는 것을 지적 없음으로 보지 말고 병합 전에 PR의 Codex 카드를 확인한다. **코드 수정, push, 병합, 브랜치 삭제, 이슈 등록을 하지 않으며, 어떤 알림도 병합 승인이 아니다**. 지적 대응은 로컬 에이전트로 한다
 - `codex-review-analysis.yml`의 분석 job에는 읽기 전용 `GITHUB_TOKEN`과 Claude 인증만, 알림 job에는 Slack webhook만 전달한다. `.github/tests/validate-codex-review-analysis.mjs`가 필수 검사 `build`에서 확인한다. 이 검사는 병합을 막을 뿐이며, PR에서 바뀐 워크플로우가 먼저 실행되는 것은 막지 못한다(#179)
 - `claude-review-response.yml`(자동 수정)은 2026-12-29에 수동 비활성화했다. #176 이전 실행을 재실행하면 옛 병합 코드가 돌 수 있으므로 **2027-01-28 전에는 다시 활성화하지 않는다**. 이후에도 권한 분리(#179) 전에는 활성화하지 않는다
 - 워크플로우에 병합·브랜치 삭제 경로를 다시 추가하지 않는다. `.github/tests/validate-explicit-merge-approval.mjs`가 필수 검사 `build`에서 이를 확인한다. CI 에이전트에 `Bash(gh api:*)`, `Bash(git push:*)`처럼 병합·삭제·태그 push가 가능한 명령을 허용하지 않는다
