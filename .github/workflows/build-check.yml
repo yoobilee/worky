@@ -12,6 +12,7 @@ jobs:
         with:
           node-version: 20
       - run: node .github/tests/validate-explicit-merge-approval.mjs
+      - run: node .github/tests/validate-codex-review-analysis.mjs
       - run: npm ci
       - run: npm run test:unit
       - run: npm run build
