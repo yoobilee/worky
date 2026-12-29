@@ -19,7 +19,7 @@ const original = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 
 // 워크플로우 전체의 지문. 아래 개별 검사가 예상하지 못한 변경도 그냥 통과하지 못하게 한다.
 // 워크플로우를 바꾸면 권한, Secret, 실행 명령을 다시 검토한 뒤 이 값을 갱신한다.
-const REVIEWED_SHA256 = "9645249b7246c5a21ea3c23a337d7a13562ced95427c97999b601da002cb18b7";
+const REVIEWED_SHA256 = "3c09c194bc18f52427be592b7090a5e94fe6d1592dadc52c99de51ad309069f4";
 
 // 허용하는 식과 if 조건의 전체 목록. 여기 없는 것은 표기(대소문자, 괄호 등)와 관계없이 거부한다.
 const EVENT_NUMBER = "github.event.pull_request.number || github.event.issue.number";
@@ -302,6 +302,25 @@ try {
   decided(comment("You have reached your Codex usage limits for code reviews."), "notify:review_skipped");
   decided(comment("To use Codex here, create an environment."), "notify:unknown_comment");
   decided(comment(`인용: ${clean()}`), "notify:unknown_comment");
+  // 알리지 않는 댓글은 실제 Codex의 지적 없음 형식과 정확히 일치해야 한다.
+  const footer = "<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team](https://example.com)\n\n</details>";
+  decided(comment(`${clean()}\n\n${footer}`), "skip:clean_comment");
+  decided(comment(`${clean()}\n\n${footer}`.replace(/\n/g, "\r\n")), "skip:clean_comment");
+  const head = "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. Nice work!";
+  for (const [name, body] of [
+    ["Reviewed commit 없음", `${head}\n\nNote: \`${HEAD.slice(0, 10)}\``],
+    ["실패 안내만 있음", `${head}\n\nReview failed: authentication error.`],
+    ["커밋 형식 오류", `${head}\n\n**Reviewed commit:** \`HEAD\``],
+    ["정상 형식 뒤 추가 문장", `${clean()}\n\nReview failed: authentication error.`],
+    ["footer 뒤 추가 문장", `${clean()}\n\n${footer}\n\nSomething went wrong.`],
+    ["닫히지 않은 footer", `${clean()}\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\nSomething went wrong.`],
+    ["다른 접기 영역", `${clean()}\n\n<details> <summary>Errors</summary>\nx\n</details>`],
+    ["첫 줄에 실패 문구", clean().replace("Nice work!", "Security review failed.")],
+    ["첫 줄에 긴 덧붙임", clean().replace("Nice work!", "x".repeat(100))],
+  ]) {
+    const result = comment(body);
+    assert.equal(`${result.outputs.decision}:${result.outputs.status}`, "notify:unknown_comment", `${name}\n${result.log}`);
+  }
   assert.notEqual(comment(clean(), {}, { login: "attacker" }).code, 0, "다른 작성자의 댓글을 처리했습니다");
   decided(comment(card(), { [`repos/${REPO}/pulls/7`]: pull({ head: { sha: HEAD, repo: { full_name: "attacker/worky" } } }) }), "skip:fork");
   decided(comment(card(), { [`repos/${REPO}/pulls/7`]: pull({ head: { sha: HEAD, repo: null } }) }), "skip:fork");
