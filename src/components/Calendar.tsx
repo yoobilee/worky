@@ -12,6 +12,7 @@ import { CalendarEvent } from "@/lib/calendarStorage";
 import { createClient } from "@/lib/supabase/client";
 import { getEventsInRange, addEvent, addEvents, updateEvent, deleteEvent } from "@/lib/db/calendar";
 import { getHolidays } from "@/lib/holidays";
+import { buildRepeatDates, type RepeatCycle } from "@/lib/repeatDates";
 import { useToast } from "@/contexts/ToastContext";
 import DatePickerInput from "./DatePickerInput";
 import { useLocale } from "@/lib/i18n/LocaleContext";
@@ -283,7 +284,7 @@ function LocationInput({ value, onChange, urlValue, onUrlChange }: {
 
 const MAX_REPEAT_COUNT = 1000;
 
-type RepeatType = "none" | "daily" | "weekly" | "monthly";
+type RepeatType = "none" | RepeatCycle;
 
 interface RepeatPickerProps {
   value: RepeatType;
@@ -477,9 +478,6 @@ export default function CalendarComponent() {
     setShowAddForm(false);
   }, [selected]);
 
-  const prevMonth = () => { month === 0  ? (setYear(y => y-1), setMonth(11)) : setMonth(m => m-1); };
-  const nextMonth = () => { month === 11 ? (setYear(y => y+1), setMonth(0))  : setMonth(m => m+1); };
-
   const firstDow    = new Date(year, month, 1).getDay();
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const cells: (number | null)[] = [
@@ -497,29 +495,18 @@ export default function CalendarComponent() {
     setShowAddForm(false);
   };
 
-  const buildRepeatDates = (start: string, end: string | null, repeat: RepeatType, maxCount: number): string[] => {
-    const dates: string[] = [];
-    const cur     = new Date(start);
-    const endDate = end ? new Date(end) : null;
-    while (dates.length < maxCount) {
-      if (endDate && cur > endDate) break;
-      dates.push(toKey(cur.getFullYear(), cur.getMonth(), cur.getDate()));
-      if (repeat === "daily") {
-        cur.setDate(cur.getDate() + 1);
-      } else if (repeat === "weekly") {
-        cur.setDate(cur.getDate() + 7);
-      } else if (repeat === "monthly") {
-        const targetDay = new Date(start).getDate();
-        cur.setMonth(cur.getMonth() + 1);
-        if (cur.getDate() !== targetDay) {
-          cur.setDate(1);
-          cur.setMonth(cur.getMonth() + 1);
-          cur.setDate(targetDay);
-        }
-      }
-    }
-    return dates;
+  // 월이 바뀌면 화면에 없는 날짜에 일정이 추가·수정되지 않도록 선택과 폼을 비운다.
+  const changeMonth = (delta: -1 | 1) => {
+    const next = new Date(year, month + delta, 1);
+    setYear(next.getFullYear());
+    setMonth(next.getMonth());
+    setSelected(null);
+    setDisplayed(null);
+    setEditingId(null);
+    resetForm();
   };
+  const prevMonth = () => changeMonth(-1);
+  const nextMonth = () => changeMonth(1);
 
   const handleAdd = async () => {
     if (!formTitle.trim() || !displayed || !userId) return;

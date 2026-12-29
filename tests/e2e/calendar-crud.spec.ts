@@ -466,3 +466,73 @@ test("수정 실패와 삭제 0건 응답을 성공처럼 반영하지 않는다
   await expect(confirmButton).toBeEnabled();
   expect(deleteRequests).toBe(2);
 });
+
+test("월을 이동하면 이전 선택 날짜에 일정이 추가되지 않는다", async ({ context, page }) => {
+  const authenticated = await authenticateTestUser(context);
+  const { user } = authenticated;
+  await installExternalRequestMocks(page);
+  await installWriteGuard(page, authenticated);
+
+  const title = `E2E month change ${crypto.randomUUID()}`;
+  const now = new Date();
+  const monthKey = (offset: number, day: number) => {
+    const target = new Date(now.getFullYear(), now.getMonth() + offset, day);
+    return `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  };
+  const previousDate = monthKey(0, 14);
+  const nextDate = monthKey(1, 15);
+  const insertedDates: string[] = [];
+
+  // 저장 요청을 모두 가로채 실제 DB에는 쓰지 않는다.
+  await page.route("**/rest/v1/calendar_events?**", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+      return;
+    }
+    if (request.method() === "POST") {
+      const inserted = request.postDataJSON() as { date: string; title: string };
+      insertedDates.push(inserted.date);
+      const row: CalendarRow = {
+        id: crypto.randomUUID(),
+        user_id: user.id,
+        title: inserted.title,
+        date: inserted.date,
+        time: null,
+        location: null,
+        location_url: null,
+        description: null,
+        recurrence_group_id: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify(row) });
+      return;
+    }
+    await route.abort("blockedbyclient");
+  });
+
+  const openAddForm = page.getByRole("button", { name: /^(일정 추가|Add Event)$/ });
+  const titleInput = page
+    .getByPlaceholder(/^(일정 제목을 입력하세요|Enter event title)$/)
+    .filter({ visible: true });
+  const submit = page.getByRole("button", { name: /^(추가|Add)$/ });
+
+  await page.goto("/calendar");
+  await selectCalendarDate(page, previousDate);
+  await openAddForm.click();
+  await titleInput.fill(title);
+
+  await page.getByRole("button", { name: /^(다음 달|Next month)$/ }).click();
+  await expect(titleInput).toHaveCount(0);
+  await expect(submit).toHaveCount(0);
+
+  await selectCalendarDate(page, nextDate);
+  await openAddForm.click();
+  await expect(titleInput).toHaveValue("");
+  await titleInput.fill(title);
+  await submit.click();
+
+  await expect(visibleText(page, title)).toBeVisible();
+  expect(insertedDates).toEqual([nextDate]);
+});
