@@ -9,6 +9,9 @@ name: Codex Review Analysis
 #   Secret과 GH_PAT는 받지 않는다.
 # - notify: Slack webhook만 받는다. GITHUB_TOKEN 권한이 없고 PR 코드를 받지 않는다.
 # - PR 코드는 읽기만 하고 실행하지 않는다.
+# 이 검사는 병합을 막을 뿐, 실행 전 보호 장치가 아니다. pull_request_review는
+# PR 쪽 워크플로우 파일로 실행되므로, 브랜치에 push할 수 있는 계정이 이 파일을
+# 바꾸면 검사 결과와 관계없이 바뀐 내용이 먼저 실행될 수 있다(#179).
 on:
   pull_request_review:
     types: [submitted]
@@ -74,7 +77,6 @@ jobs:
           mkdir -p "$IN"
 
           emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
-          CLEAN_TEXT="Codex Review: Didn't find any major issues"
           finish() { emit status "$2"; emit decision "$1"; echo "decision=$1 status=$2"; exit 0; }
 
           [[ "$NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::PR 번호가 올바르지 않습니다"; exit 1; }
@@ -99,15 +101,6 @@ jobs:
             esac
           }
 
-          # 본문에 적힌 커밋(축약 SHA 포함) 중 현재 HEAD와 일치하는 것이 있는지 본다.
-          mentions_head() {
-            local sha
-            while IFS= read -r sha; do
-              if [ -n "$sha" ] && [[ "$HEAD_SHA" == "$sha"* ]]; then return 0; fi
-            done < <(grep -oiE '\b[0-9a-f]{7,40}\b' <<<"$1" | tr '[:upper:]' '[:lower:]' || true)
-            return 1
-          }
-
           if [ "$EVENT_NAME" = "pull_request_review" ]; then
             [[ "$REVIEW_ID" =~ ^[0-9]+$ ]] || { echo "::error::리뷰 ID가 올바르지 않습니다"; exit 1; }
             REVIEW=$(gh api "repos/$REPO/pulls/$NUMBER/reviews/$REVIEW_ID")
@@ -128,7 +121,7 @@ jobs:
 
             {
               printf '# Codex 리뷰 본문\n\n%s\n\n# 인라인 코멘트 (%s건)\n' "$BODY" "$COUNT"
-              jq -r '.[] | "\n## \(.path):\(.line // "?")\n\n\(.body)"' "$IN/inline.json"
+              jq -r 'to_entries[] | "\n## [\(.key + 1)] \(.value.path):\(.value.line // "?")\n\n\(.value.body)"' "$IN/inline.json"
             } > "$IN/review.md"
 
             # 심각도는 에이전트 판단이 아니라 Codex 원문의 배지에서 읽는다.
@@ -151,53 +144,79 @@ jobs:
           fi
           BODY=$(jq -r '.body // ""' <<<"$COMMENT")
 
-          if [[ "$BODY" == *"Codex Review Summary"* ]]; then
-            # 상태 카드. 리뷰를 시작할 때 만들어지고 끝나면 수정된다. 카드에 숨겨진
-            # 상태값(codex-review-state:v1)에 리뷰한 커밋과 지적 유무가 있다.
-            # PR의 👍 반응은 어느 커밋에 대한 것인지 알 수 없어 근거로 쓰지 않는다.
-            STATE=$(sed -n 's/^<!-- codex-review-state:v1 \(.*\) -->[[:space:]]*$/\1/p' <<<"$BODY" | head -n 1)
-            if ! jq -e '(.code_review | type) == "object"' <<<"$STATE" >/dev/null 2>&1; then finish notify unknown_summary; fi
-            case "$(jq -r '.code_review.status // ""' <<<"$STATE")" in
-              completed) ;;
-              in_progress|running|queued|pending|started) finish skip in_progress ;;
-              *) finish notify unknown_summary ;;
-            esac
-            REVIEWED_SHA=$(jq -r '.code_review.commit_sha // ""' <<<"$STATE")
-            if [[ "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]]; then emit reviewed_sha "$REVIEWED_SHA"; fi
-            if [ "$REVIEWED_SHA" != "$HEAD_SHA" ]; then finish notify stale; fi
+          # 미실행 안내는 다른 문구와 함께 있어도 항상 먼저 확인한다.
+          if is_review_skipped "$BODY"; then finish notify review_skipped; fi
 
-            # 지적이 있으면 리뷰 이벤트가, "지적 없음" 댓글이 따로 있으면 그 댓글
-            # 이벤트가 알린다. 늦게 도착할 수 있어 한 번 더 확인한다.
-            for TRY in 1 2; do
-              REVIEWS=$(gh api --paginate --slurp "repos/$REPO/pulls/$NUMBER/reviews?per_page=100")
-              if jq -e --arg bot "$BOT" --arg sha "$HEAD_SHA" \
-                'any(.[][]; .user.login == $bot and .commit_id == $sha)' <<<"$REVIEWS" >/dev/null; then
-                finish skip handled_by_review
-              fi
-              COMMENTS=$(gh api --paginate --slurp "repos/$REPO/issues/$NUMBER/comments?per_page=100")
-              if jq -e --arg bot "$BOT" --arg sha "${HEAD_SHA:0:10}" --arg clean "$CLEAN_TEXT" \
-                'any(.[][]; .user.login == $bot and (.body | contains($clean) and contains($sha)))' <<<"$COMMENTS" >/dev/null; then
-                finish skip handled_by_comment
-              fi
-              if [ "$TRY" -eq 1 ]; then sleep "$RESULT_WAIT"; fi
-            done
-            # "지적 없음"은 값이 정확히 false일 때만 인정한다. 보안 리뷰 지적도 확인한다.
-            if jq -e '.code_review.has_any_findings == false and .security_review.has_any_findings != true' <<<"$STATE" >/dev/null; then
-              finish notify clean
+          # Codex 상태 카드에 숨겨진 상태값(codex-review-state:v1). 카드는 PR마다
+          # 하나이며 리뷰를 시작할 때와 끝낼 때 수정된다.
+          card_state() { sed -n 's/^<!-- codex-review-state:v1 \(.*\) -->[[:space:]]*$/\1/p' <<<"$1" | head -n 1; }
+
+          if [[ "$BODY" != *"Codex Review Summary"* ]]; then
+            # "지적 없음" 댓글만으로는 결론을 내리지 않는다. 같은 커밋을 리뷰 중이거나
+            # 끝낸 카드가 있으면 그 카드의 이벤트가 결과를 알리므로 건너뛴다.
+            FIRST_LINE=$(sed -E 's/<!--.*-->//' <<<"$BODY" | grep -m 1 '[^[:space:]]' || true)
+            if [[ "$FIRST_LINE" != "Codex Review: Didn't find any major issues"* ]]; then finish notify unknown_comment; fi
+            CLEAN_SHA=$(sed -nE 's/^\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`[[:space:]]*$/\1/p' <<<"$BODY")
+            [[ "$CLEAN_SHA" =~ ^[0-9a-f]{7,40}$ ]] || finish notify unknown_comment
+            CARD=$(gh api --paginate --slurp "repos/$REPO/issues/$NUMBER/comments?per_page=100" |
+              jq -r --arg bot "$BOT" '[.[][] | select(.user.login == $bot and (.body | contains("<!-- codex-review-state:v1 ")))] | last | .body // ""')
+            if jq -e --arg sha "$CLEAN_SHA" '
+              (.code_review.commit_sha | type == "string" and startswith($sha)) and
+              (.code_review.status | . == "running" or . == "completed")
+            ' <<<"$(card_state "$CARD")" >/dev/null 2>&1; then
+              finish skip handled_by_card
             fi
-            finish notify no_evidence
+            finish notify unlinked_clean
           fi
 
-          # 본문 맨 앞의 숨은 주석(codex-review-receipt)과 빈 줄을 뗀 첫 줄로 판단한다.
-          FIRST_LINE=$(sed -E 's/<!--.*-->//' <<<"$BODY" | grep -m 1 '[^[:space:]]' || true)
-          if [[ "$FIRST_LINE" == "$CLEAN_TEXT"* ]]; then
-            if ! mentions_head "$BODY"; then finish notify stale; fi
-            emit reviewed_sha "$HEAD_SHA"
+          # 여기부터 상태 카드. "지적 없음"을 확정하는 곳은 여기뿐이다.
+          # PR의 👍 반응은 어느 커밋에 대한 것인지 알 수 없어 근거로 쓰지 않는다.
+          # 보안 리뷰는 네 값이 모두 null이면 요청하지 않은 것으로 본다. 필드가 없거나
+          # 처음 보는 값이면 결론을 내리지 않는다.
+          RESULT=$(jq -r --arg head "$HEAD_SHA" '
+            ["commit_sha", "has_any_findings", "has_unresolved_findings", "status"] as $fields |
+            if (type != "object") or (keys != ["code_review", "security_review"]) or
+               any(.[]; type != "object" or (keys != $fields)) then "unknown_summary"
+            else
+              ([.code_review] + (if any(.security_review[]; . != null) then [.security_review] else [] end)) as $reviews |
+              if any($reviews[]; .status | . == "running" or . == "in_progress" or . == "queued" or . == "pending") then "in_progress"
+              elif any($reviews[]; .status != "completed") then "unknown_summary"
+              elif any($reviews[]; .commit_sha != $head) then "stale"
+              elif any($reviews[]; .has_any_findings == true or .has_unresolved_findings == true) then "findings"
+              elif all($reviews[]; .has_any_findings == false and .has_unresolved_findings == false) then "clean"
+              else "unknown_summary" end
+            end
+          ' <<<"$(card_state "$BODY")" 2>/dev/null || true)
+          case "$RESULT" in
+            in_progress) finish skip in_progress ;;
+            stale) finish notify stale ;;
+            findings|clean) emit reviewed_sha "$HEAD_SHA" ;;
+            *) finish notify unknown_summary ;;
+          esac
+
+          # 카드와 같은 커밋의 Codex 리뷰를 대조한다. 늦게 도착할 수 있어 두 번 확인한다.
+          # 같은 커밋을 여러 번 리뷰할 수 있으므로 커밋만으로는 연결하지 않는다. 리뷰는
+          # 카드가 끝나기 몇 초 전에 제출되고 리뷰 한 번은 1분 넘게 걸리므로(#182 실측),
+          # 카드 갱신과 60초 안에 제출된 것만 이번 리뷰로 본다.
+          LINKED=false
+          SAME_COMMIT=false
+          for TRY in 1 2; do
+            REVIEWS=$(gh api --paginate --slurp "repos/$REPO/pulls/$NUMBER/reviews?per_page=100" |
+              jq -c --arg bot "$BOT" --arg sha "$HEAD_SHA" '[.[][] | select(.user.login == $bot and .commit_id == $sha) | .submitted_at]')
+            if [ "$REVIEWS" != "[]" ]; then SAME_COMMIT=true; fi
+            LINKED=$(jq --arg card "$COMMENT_UPDATED_AT" 'any(.[]; (fromdateiso8601 - ($card | fromdateiso8601)) | . >= -60 and . <= 60)' <<<"$REVIEWS")
+            if [ "$TRY" -eq 1 ] && [ "$LINKED" != "true" ]; then sleep "$RESULT_WAIT"; fi
+          done
+
+          if [ "$RESULT" = "clean" ]; then
+            # 카드는 지적 없음인데 같은 커밋에 지적 리뷰가 있으면 사람이 확인한다.
+            if [ "$SAME_COMMIT" = "true" ]; then finish notify conflict; fi
             finish notify clean
           fi
-
-          if is_review_skipped "$BODY"; then finish notify review_skipped; fi
-          finish notify unknown_comment
+          # 지적은 리뷰 이벤트가 분석해 알린다. 이번 리뷰가 확인되지 않거나 충돌 등으로
+          # 리뷰 이벤트가 실행되지 않았을 수 있으면 여기서도 알린다.
+          if [ "$LINKED" = "true" ] && [ "$(jq -r '.mergeable' <<<"$PR")" = "true" ]; then finish skip handled_by_review; fi
+          finish notify findings
 
       - name: 리뷰 대상 커밋 checkout
         if: steps.collect.outputs.decision == 'analyze'
@@ -252,7 +271,7 @@ jobs:
             --permission-mode dontAsk
             --tools "Read,Grep,Glob"
             --allowedTools "Read,Grep,Glob"
-            --json-schema '{"type":"object","additionalProperties":false,"properties":{"verdict":{"type":"string","enum":["findings","no_findings","incomplete"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"location":{"type":"string"},"problem":{"type":"string"},"assessment":{"type":"string","enum":["valid","unclear","invalid"]},"reason":{"type":"string"},"recommendation":{"type":"string"}},"required":["location","problem","assessment","reason","recommendation"]}}},"required":["verdict","summary","findings"]}'
+            --json-schema '{"type":"object","additionalProperties":false,"properties":{"verdict":{"type":"string","enum":["findings","no_findings","incomplete"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"source":{"type":"integer"},"location":{"type":"string"},"problem":{"type":"string"},"assessment":{"type":"string","enum":["valid","unclear","invalid"]},"reason":{"type":"string"},"recommendation":{"type":"string"}},"required":["source","location","problem","assessment","reason","recommendation"]}}},"required":["verdict","summary","findings"]}'
           # 리뷰 내용은 프롬프트에 끼워 넣지 않고 파일로만 전달한다.
           prompt: |
             너는 코드 리뷰 분석가다. 현재 디렉터리는 리뷰 대상 커밋의 저장소다.
@@ -266,6 +285,7 @@ jobs:
 
             할 일:
             1. review.md의 지적을 하나도 빠뜨리지 말고 findings에 하나씩 넣는다.
+               source에는 인라인 코멘트 제목의 [번호]를 적는다. 본문에만 있는 지적은 0이다.
             2. 지적마다 관련 코드를 직접 읽고 타당한지 판단한다.
                valid: 코드로 문제를 확인함 / invalid: 코드로 반박할 근거가 있음 /
                unclear: 확인할 수 없음. 애매하면 unclear로 둔다.
@@ -320,7 +340,7 @@ jobs:
             (.verdict | . == "findings" or . == "no_findings" or . == "incomplete") and
             (.summary | type == "string") and
             (.findings | type == "array") and
-            all(.findings[]; (.location | type == "string") and (.problem | type == "string") and
+            all(.findings[]; (.source | type == "number") and (.location | type == "string") and (.problem | type == "string") and
               (.assessment | . == "valid" or . == "unclear" or . == "invalid") and
               (.reason | type == "string") and (.recommendation | type == "string"))
           ' <<<"$STRUCTURED_OUTPUT" >/dev/null 2>&1; then
@@ -329,10 +349,11 @@ jobs:
           # 결론이 Codex 원문과 맞지 않으면 믿지 않는다.
           if ! jq -e --argjson count "${INLINE_COUNT:-0}" '
             if .verdict == "no_findings" then $count == 0 and (.findings | length) == 0
-            elif .verdict == "findings" then (.findings | length) >= $count and (.findings | length) > 0
+            elif .verdict == "findings" then
+              (.findings | length) > 0 and ([.findings[].source] | unique - [0]) == [range(1; $count + 1)]
             else true end
           ' <<<"$STRUCTURED_OUTPUT" >/dev/null; then
-            fail "분석 결과가 Codex 인라인 지적 ${INLINE_COUNT:-0}건과 맞지 않음"
+            fail "분석 결과에 빠지거나 맞지 않는 지적이 있음(Codex 인라인 ${INLINE_COUNT:-0}건)"
           fi
 
           REPORT=$(jq -c --argjson changed "$HEAD_CHANGED" '
@@ -384,13 +405,16 @@ jobs:
                 DETAIL="Codex가 이 커밋에서 주요 지적을 남기지 않았습니다." ;;
               notify:stale) DETAIL="Codex 결과가 현재 HEAD가 아닌 커밋에 대한 것입니다. 최신 커밋의 리뷰가 필요합니다." ;;
               notify:review_skipped) DETAIL="Codex가 리뷰를 실행하지 않았다는 안내(건너뜀, 한도 초과 등)를 남겼습니다. 코드 검증이 이뤄지지 않았습니다." ;;
-              notify:no_evidence) DETAIL="Codex 상태는 완료지만 지적이나 지적 없음을 나타내는 결과를 찾지 못했습니다." ;;
+              notify:findings) DETAIL="Codex 상태 카드에 지적이 있다고 표시됐지만 이번 리뷰의 분석과 연결하지 못했습니다. PR에서 지적을 직접 확인해주세요." ;;
+              notify:conflict) DETAIL="Codex 상태 카드는 지적 없음이지만 같은 커밋에 Codex가 남긴 리뷰가 있습니다. 지적이 해결됐는지 확인해주세요." ;;
+              notify:unlinked_clean) DETAIL="Codex의 지적 없음 댓글이 있지만 같은 커밋의 상태 카드로 확인되지 않습니다." ;;
               notify:too_large) DETAIL="리뷰 내용이 너무 길어 자동 분석하지 않았습니다." ;;
               notify:unknown_summary|notify:unknown_comment) DETAIL="해석할 수 없는 Codex 댓글입니다. 내용을 직접 확인해주세요." ;;
               analyze:review)
                 HEADING="⚠️ Codex 지적 확인 필요"
                 if ! DETAIL=$(jq -er --arg count "$INLINE_COUNT" --arg severity "$SEVERITY" '
                   def assessment_name: {valid: "타당", unclear: "판단 불가", invalid: "타당하지 않음"}[.];
+                  (if .head_changed then "※ 리뷰한 커밋이 현재 HEAD와 다르거나 확인되지 않았습니다.\n" else "" end) +
                   "Codex 인라인 지적 \($count)건, 최고 심각도 \($severity)\n" +
                   (if .state != "ok" then "자동 분석 실패: \(.reason)"
                    else
@@ -398,8 +422,7 @@ jobs:
                      .summary +
                      ([.findings[] | "\n\n• [\(.assessment | assessment_name)] \(.location)\n\(.problem)\n근거: \(.reason)\n권장: \(.recommendation)"] | join("")) +
                      (if .total > (.findings | length) then "\n\n외 \(.total - (.findings | length))건" else "" end)
-                   end) +
-                  (if .head_changed then "\n\n※ 리뷰한 커밋이 현재 HEAD와 다르거나 확인되지 않았습니다." else "" end)
+                   end)
                 ' <<<"$REPORT"); then
                   DETAIL="분석 결과를 읽지 못했습니다. PR에서 Codex 리뷰를 직접 확인해주세요."
                 fi ;;
