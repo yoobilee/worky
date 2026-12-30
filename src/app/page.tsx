@@ -222,7 +222,11 @@ export default function HomePage() {
           console.error("홈 할 일 조회 실패:", error);
           return null;
         }),
-        getSettings(uid),
+        // undefined는 "설정 없음"(null)이 아니라 조회 실패다.
+        getSettings(uid, { throwOnError: true }).catch((error) => {
+          console.error("홈 설정 조회 실패:", error);
+          return undefined;
+        }),
         getClients(uid),
       ]);
       customGreetingRef.current = dbSettings?.custom_greeting ?? null;
@@ -291,7 +295,8 @@ export default function HomePage() {
       setDataLoaded(true);
 
       // 온보딩: 전부 비어있는 신규 사용자에게만 표시
-      const isNew = !dbSettings?.sender_info && !dbSettings?.job_preset && !dbSettings?.join_date;
+      // 조회에 실패하면 신규 사용자인지 알 수 없으므로 열지 않는다. 저장하면 기존 설정을 덮어쓴다.
+      const isNew = dbSettings !== undefined && !dbSettings?.sender_info && !dbSettings?.job_preset && !dbSettings?.join_date;
       if (isNew && localStorage.getItem("worky_onboarding_dismissed") !== "true") {
         setOnboardingUid(uid);
         setShowOnboarding(true);
