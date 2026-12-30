@@ -24,6 +24,25 @@ interface Todo {
   originalId?: string;  // 이월 원본 todo의 id (중복 방지용)
 }
 
+// 목록은 항상 불러온 날짜와 함께 다룬다. "ready"일 때만 편집하고 저장한다.
+interface TodoList {
+  date: string;
+  todos: Todo[];
+  status: "loading" | "ready" | "failed";
+}
+
+const TODO_SAVE_TOAST_SCOPE = "todo-save";
+
+// 진행 중인 할 일 저장. 저장이 끝나기 전의 목록을 읽어 와 편집하면 방금 저장한 내용을 덮어쓰므로
+// 조회 전에 기다린다. 다른 화면에 다녀와도 유지되도록 컴포넌트 밖에 둔다.
+const pendingTodoWrites = new Set<Promise<void>>();
+
+function trackTodoWrite<T>(write: Promise<T>): Promise<T> {
+  const settled: Promise<void> = write.then(() => {}, () => {}).then(() => { pendingTodoWrites.delete(settled); });
+  pendingTodoWrites.add(settled);
+  return write;
+}
+
 type MemoTab = "업무" | "회의" | "개인";
 
 const MEMO_TABS: { id: MemoTab; labelKey: TranslationKey }[] = [
@@ -81,16 +100,11 @@ function formatOriginalDate(dateStr: string, t: (k: TranslationKey) => string): 
 }
 
 // 과거 날짜 미완료 항목 → 오늘로 이월 (id 기반 중복 방지)
-async function doCarryoverAsync(
-  userId: string,
-  targetDate: string,
-  existingTodos: Todo[]
-): Promise<Todo[]> {
+function mergeCarryovers(existingTodos: Todo[], pastRows: { date: string; todos: Todo[] }[]): Todo[] {
   const carriedIds = new Set(
     existingTodos.filter((t) => t.carriedOver && t.originalId).map((t) => t.originalId!)
   );
 
-  const pastRows = await getPastTodoRows(userId, targetDate);
   const newCarryovers: Todo[] = [];
 
   for (const row of pastRows) {
@@ -111,9 +125,26 @@ async function doCarryoverAsync(
   }
 
   if (newCarryovers.length === 0) return existingTodos;
-  const merged = [...newCarryovers, ...existingTodos];
-  await upsertTodos(userId, targetDate, merged);
-  return merged;
+  return [...newCarryovers, ...existingTodos];
+}
+
+// 원본의 완료 상태를 다른 날짜로 이월된 복사본에 반영한다.
+async function syncCarriedCopies(userId: string, originalDate: string, originalId: string, completed: boolean): Promise<void> {
+  const rows = await getRowsByOriginalId(userId, originalId);
+  const results = await Promise.allSettled(rows.map(async (row) => {
+    if (row.date === originalDate) return; // 원본이 있는 행은 changeTodos가 저장한다
+    const match = row.todos.find((t) => t.originalId === originalId);
+    if (!match) return;
+    if (completed) {
+      // 원본 완료 → 이월된 복사본은 더 이상 필요 없으므로 삭제
+      await deleteTodoFromRow(userId, row.date, match.id);
+    } else if (match.completed) {
+      // 원본을 다시 미완료로 되돌린 경우 (드문 케이스) — 기존처럼 동기화
+      await updateTodoInRow(userId, row.date, match.id, completed);
+    }
+  }));
+  const failed = results.find((result) => result.status === "rejected");
+  if (failed) throw failed.reason;
 }
 
 export default function TodoMemo() {
@@ -188,7 +219,8 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
   const { t, locale } = useLocale();
   const DAY_LABELS = locale === "en" ? DAY_LABELS_EN : DAY_LABELS_KO;
   const MONTH_NAMES = locale === "en" ? MONTH_NAMES_EN : MONTH_NAMES_KO;
-  const [todos,        setTodos]        = useState<Todo[]>([]);
+  const [todoList,     setTodoList]     = useState<TodoList>(() => ({ date: todayKey(), todos: [], status: "loading" }));
+  const { date: selectedDate, todos, status: todoStatus } = todoList;
   const [input,        setInput]        = useState("");
   const [memoTab,        setMemoTab]        = useState<MemoTab>("업무");
   const [confirmAction,  setConfirmAction]  = useState<"completed" | { field: MemoField; displayed: MemoState } | null>(null);
@@ -199,7 +231,6 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
   const { value: memoValue, status, loaded: memoLoaded, conflict } = displayedMemo;
   const saveStatus = authFailed ? "failed" : status;
   const [hydrated,     setHydrated]     = useState(false);
-  const [selectedDate, setSelectedDate] = useState<string>(todayKey);
 
   // 커스텀 날짜 피커
   const [pickerOpen,  setPickerOpen]  = useState(false);
@@ -216,7 +247,7 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
   const lastReconnect   = useRef<number | null>(null);
   const authRevisionRef = useRef(authRevision);
   const pickerRef       = useRef<HTMLDivElement>(null);
-  const selectedDateRef = useRef<string>(selectedDate);
+  const todoLoadIdRef   = useRef(0);
   const containerRef    = useRef<HTMLDivElement>(null);
   const leftRatioRef    = useRef(leftRatio);
 
@@ -329,44 +360,65 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
     };
   }, [userId, memoConnection, dismissScope]);
 
+  // 날짜의 할 일을 불러온다. 오늘이면 이월까지 끝낸 뒤 편집할 수 있게 한다.
+  const loadTodos = useCallback(async (date: string) => {
+    const loadId = ++todoLoadIdRef.current;
+    // 다른 날짜로 옮겼거나 화면을 떠났으면 늦게 온 결과를 화면과 저장에 쓰지 않는다.
+    const isCurrent = () => loadId === todoLoadIdRef.current;
+    const finish = (status: "ready" | "failed", loaded: Todo[] = []) => {
+      setTodoList({ date, todos: loaded, status });
+      setHydrated(true);
+    };
+    if (!userId) {
+      // undefined는 사용자 확인 실패라서 할 일이 없는지 알 수 없다.
+      finish(userId === null ? "ready" : "failed");
+      return;
+    }
+    setTodoList({ date, todos: [], status: "loading" });
+    try {
+      await Promise.all(pendingTodoWrites);
+      if (!isCurrent()) return;
+      let loaded: Todo[] = await getTodos(userId, date);
+      if (!isCurrent()) return;
+      if (date === todayKey()) {
+        const merged = mergeCarryovers(loaded, await getPastTodoRows(userId, date));
+        if (!isCurrent()) return;
+        if (merged !== loaded) await trackTodoWrite(upsertTodos(userId, date, merged));
+        if (!isCurrent()) return;
+        loaded = merged;
+      }
+      finish("ready", loaded);
+    } catch (error) {
+      if (!isCurrent()) return;
+      console.error("할 일 조회 실패:", error);
+      finish("failed");
+    }
+  }, [userId]);
+
   // 초기 로드
   useEffect(() => {
     if (userId === undefined && !authFailed) return;
-    if (!userId) { setHydrated(true); return; }
-    let active = true;
-    const today = todayKey();
-    const loadTodos = getTodos(userId, today).then(todayTodos =>
-      active ? doCarryoverAsync(userId, today, todayTodos) : todayTodos
-    );
-    loadTodos.then(todayTodos => {
-      if (active) {
-        setTodos(todayTodos);
-        setHydrated(true);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [userId, authFailed]);
+    void loadTodos(todayKey());
+    return () => { todoLoadIdRef.current += 1; };
+  }, [userId, authFailed, loadTodos]);
 
-  // 할 일 저장 (Supabase)
-  useEffect(() => {
-    if (!hydrated || !userId) return;
-    upsertTodos(userId, selectedDateRef.current, todos).catch(() => { toast.error(t("todo_save_fail")); });
-  }, [todos, hydrated, userId]);
+  const notifyTodoSaveFailure = (error: unknown) => {
+    console.error("할 일 저장 실패:", error);
+    toast.error(t("todo_save_fail"), TODO_SAVE_TOAST_SCOPE);
+  };
 
-  // 날짜 이동 + 이월 처리
-  const goToDate = useCallback(async (newDate: string) => {
-    selectedDateRef.current = newDate;
-    setSelectedDate(newDate);
+  // 사용자의 변경만 저장한다. 저장 날짜는 화면의 목록을 불러온 날짜다.
+  const changeTodos = (next: Todo[]) => {
+    if (todoStatus !== "ready") return;
+    setTodoList({ date: selectedDate, todos: next, status: "ready" });
+    if (userId) trackTodoWrite(upsertTodos(userId, selectedDate, next)).catch(notifyTodoSaveFailure);
+  };
+
+  // 날짜 이동
+  const goToDate = (newDate: string) => {
     setPickerOpen(false);
-    if (!userId) { setTodos([]); return; }
-    let loaded = await getTodos(userId, newDate);
-    if (newDate === todayKey()) {
-      loaded = await doCarryoverAsync(userId, newDate, loaded);
-    }
-    setTodos(loaded);
-  }, [userId]);
+    void loadTodos(newDate);
+  };
 
   const openPicker = () => {
     const [y, m] = selectedDate.split("-").map(Number);
@@ -428,55 +480,40 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
 
   const addTodo = () => {
     const text = input.trim();
-    if (!text) return;
-    setTodos((prev) => [
-      ...prev,
-      { id: crypto.randomUUID(), text, completed: false, createdAt: Date.now() },
-    ]);
+    if (!text || todoStatus !== "ready") return;
+    changeTodos([...todos, { id: crypto.randomUUID(), text, completed: false, createdAt: Date.now() }]);
     setInput("");
     inputRef.current?.focus();
   };
 
   const toggleTodo = (id: string) => {
     const target = todos.find((t) => t.id === id);
-    if (!target) return;
+    if (!target || todoStatus !== "ready") return;
     const newCompleted = !target.completed;
 
-    setTodos((prev) => prev.map((t) => (t.id === id ? { ...t, completed: newCompleted } : t)));
+    changeTodos(todos.map((t) => (t.id === id ? { ...t, completed: newCompleted } : t)));
 
     if (!userId) return;
 
     // 복사본을 체크/해제한 경우 → 원본도 동기화
     if (target.carriedOver && target.originalId && target.originalDate) {
-      updateTodoInRow(userId, target.originalDate, target.originalId, newCompleted).catch(() => {});
+      trackTodoWrite(updateTodoInRow(userId, target.originalDate, target.originalId, newCompleted)).catch(notifyTodoSaveFailure);
     }
 
     // 원본을 체크/해제한 경우 → 그 원본에서 나온 모든 복사본도 동기화
     if (!target.carriedOver) {
-      getRowsByOriginalId(userId, id).then((rows) => {
-        for (const row of rows) {
-          if (row.date === selectedDateRef.current) continue; // 현재 화면의 행은 기존 useEffect가 처리
-          const match = row.todos.find((t) => t.originalId === id);
-          if (!match) continue;
-          if (newCompleted) {
-            // 원본 완료 → 이월된 복사본은 더 이상 필요 없으므로 삭제
-            deleteTodoFromRow(userId, row.date, match.id).catch(() => {});
-          } else if (match.completed !== newCompleted) {
-            // 원본을 다시 미완료로 되돌린 경우 (드문 케이스) — 기존처럼 동기화
-            updateTodoInRow(userId, row.date, match.id, newCompleted).catch(() => {});
-          }
-        }
-      }).catch(() => {});
+      trackTodoWrite(syncCarriedCopies(userId, selectedDate, id, newCompleted)).catch(notifyTodoSaveFailure);
     }
   };
 
-  const deleteTodo = (id: string) =>
-    setTodos((prev) => prev.filter((t) => t.id !== id));
+  const deleteTodo = (id: string) => changeTodos(todos.filter((t) => t.id !== id));
 
   const total     = todos.length;
   const completed = todos.filter((t) => t.completed).length;
   const progress  = total === 0 ? 0 : Math.round((completed / total) * 100);
   const isToday   = selectedDate === todayKey();
+  // 조회 중이거나 실패했을 때 0으로 표시하면 할 일이 없는 것처럼 보인다.
+  const statValue = (value: number) => (todoStatus === "ready" ? String(value) : "-");
 
   if (!hydrated) {
     return (
@@ -501,7 +538,7 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
       {confirmAction === "completed" && (
         <ConfirmModal
           message={t("todo_confirm_completed")}
-          onConfirm={() => { setTodos((prev) => prev.filter((td) => !td.completed)); setConfirmAction(null); }}
+          onConfirm={() => { changeTodos(todos.filter((td) => !td.completed)); setConfirmAction(null); }}
           onCancel={() => setConfirmAction(null)}
         />
       )}
@@ -517,16 +554,16 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
       <div className="grid grid-cols-2 lg:grid-cols-3 gap-4 shrink-0">
         <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-5 shadow-sm">
           <p className="text-xs font-medium text-slate-500 dark:text-zinc-400 uppercase tracking-wider">{t("todo_stat_total")}</p>
-          <p className="text-3xl font-bold mt-2 text-slate-800 dark:text-slate-100">{total}</p>
+          <p className="text-3xl font-bold mt-2 text-slate-800 dark:text-slate-100">{statValue(total)}</p>
         </div>
         <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-5 shadow-sm">
           <p className="text-xs font-medium text-slate-500 dark:text-zinc-400 uppercase tracking-wider">{t("todo_stat_done")}</p>
-          <p className="text-3xl font-bold mt-2" style={{ color: "var(--primary)" }}>{completed}</p>
+          <p className="text-3xl font-bold mt-2" style={{ color: "var(--primary)" }}>{statValue(completed)}</p>
         </div>
         <div className="col-span-2 lg:col-span-1 bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-5 shadow-sm">
           <div className="flex items-center justify-between">
             <p className="text-xs font-medium text-slate-500 dark:text-zinc-400 uppercase tracking-wider">{t("todo_stat_rate")}</p>
-            <span className="text-sm font-bold" style={{ color: "var(--primary)" }}>{progress}%</span>
+            <span className="text-sm font-bold" style={{ color: "var(--primary)" }}>{statValue(progress)}%</span>
           </div>
           <div className="mt-3 h-2 bg-slate-100 dark:bg-zinc-700 rounded-full overflow-hidden">
             <div
@@ -534,7 +571,7 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
               style={{ width: `${progress}%`, background: "linear-gradient(90deg, #6C63FF, #9C95FF)" }}
             />
           </div>
-          <p className="text-xs text-slate-500 dark:text-zinc-400 mt-2">{tFormat(t("todo_stat_remaining"), { n: String(total - completed) })}</p>
+          <p className="text-xs text-slate-500 dark:text-zinc-400 mt-2">{tFormat(t("todo_stat_remaining"), { n: statValue(total - completed) })}</p>
         </div>
       </div>
 
@@ -657,11 +694,12 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && addTodo()}
               placeholder={t("todo_add_placeholder")}
+              disabled={todoStatus !== "ready"}
               className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm text-slate-800 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#6C63FF]/40 transition"
             />
             <button
               onClick={addTodo}
-              disabled={!input.trim()}
+              disabled={!input.trim() || todoStatus !== "ready"}
               className="px-3.5 py-2 rounded-xl text-sm font-semibold text-white transition-all disabled:opacity-40 whitespace-nowrap shrink-0 min-w-fit"
               style={{ background: "var(--primary)" }}
             >
@@ -671,7 +709,11 @@ function TodoMemoContent({ userId, authRevision, authFailed, retryAuth }: {
 
           {/* 목록 */}
           <div className="space-y-2 flex-1 min-h-0 overflow-y-auto">
-            {todos.length === 0 ? (
+            {todoStatus === "failed" ? (
+              <div role="alert" className="px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 text-sm">
+                {t("todo_load_error")}
+              </div>
+            ) : todoStatus === "loading" ? null : todos.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-8 text-slate-300 dark:text-zinc-600">
                 <svg className="w-10 h-10 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5}

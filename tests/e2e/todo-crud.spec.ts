@@ -281,11 +281,7 @@ function isTodoResponse(response: Response, fixture: TodoFixture, method: string
   }
   const payload = request.postDataJSON() as TodoRow;
   return payload.user_id === fixture.user.id && payload.date === fixture.date &&
-    (completed === undefined
-      // A foreign carryover item may already be present at initial hydration;
-      // only require that our own item hasn't been added yet.
-      ? !(payload.todos as TodoItem[]).some((item) => item.text === fixture.text)
-      : (payload.todos as TodoItem[]).some((item) => item.text === fixture.text && item.completed === completed));
+    (payload.todos as TodoItem[]).some((item) => item.text === fixture.text && item.completed === completed);
 }
 
 async function expectSuccessfulResponse(pending: Promise<Response>, stage: string) {
@@ -297,11 +293,9 @@ async function expectSuccessfulResponse(pending: Promise<Response>, stage: strin
 
 test("테스트 계정이 할 일을 등록·완료하고 새로고침 후에도 완료 상태가 유지된다", async ({ page, todo }) => {
   const initialRead = page.waitForResponse((response) => isTodoResponse(response, todo, "GET"));
-  const initialSave = page.waitForResponse((response) => isTodoResponse(response, todo, "POST"));
   await Promise.all([
     page.goto("/todo"),
     expectSuccessfulResponse(initialRead, "Initial todo read"),
-    expectSuccessfulResponse(initialSave, "Initial todo hydration save"),
   ]);
 
   await page.getByPlaceholder(/^(새 할 일 추가\.\.\.|Add a new todo\.\.\.)$/).fill(todo.text);
@@ -337,11 +331,9 @@ test("테스트 계정이 할 일을 등록·완료하고 새로고침 후에도
     .toEqual([{ ...created[0], completed: true }]);
 
   const reloadRead = page.waitForResponse((response) => isTodoResponse(response, todo, "GET"));
-  const reloadSave = page.waitForResponse((response) => isTodoResponse(response, todo, "POST", true));
   const [, reloaded] = await Promise.all([
     page.reload(),
     expectSuccessfulResponse(reloadRead, "Reloaded todo read"),
-    expectSuccessfulResponse(reloadSave, "Reload hydration save"),
   ]);
   // maybeSingle() converts the REST array to an object inside supabase-js.
   const body = await reloaded.json() as Array<Pick<TodoRow, "todos">>;
