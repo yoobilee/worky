@@ -16,12 +16,13 @@ export interface TodoItem {
 
 export async function getTodos(userId: string, date: string): Promise<TodoItem[]> {
   const supabase = createClient();
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("todos")
     .select("todos")
     .eq("user_id", userId)
     .eq("date", date)
     .maybeSingle();
+  if (error) throw error;
   return (data?.todos as TodoItem[]) ?? [];
 }
 
@@ -30,11 +31,12 @@ export async function getPastTodoRows(
   beforeDate: string
 ): Promise<{ date: string; todos: TodoItem[] }[]> {
   const supabase = createClient();
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("todos")
     .select("date, todos")
     .eq("user_id", userId)
     .lt("date", beforeDate);
+  if (error) throw error;
   return (data ?? []) as { date: string; todos: TodoItem[] }[];
 }
 
@@ -43,10 +45,11 @@ export async function getRowsByOriginalId(
   originalId: string
 ): Promise<{ date: string; todos: TodoItem[] }[]> {
   const supabase = createClient();
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("todos")
     .select("date, todos")
     .eq("user_id", userId);
+  if (error) throw error;
   const rows = (data ?? []) as { date: string; todos: TodoItem[] }[];
   return rows.filter((row) => row.todos.some((t) => t.originalId === originalId));
 }
@@ -58,12 +61,13 @@ export async function updateTodoInRow(
   completed: boolean
 ): Promise<void> {
   const supabase = createClient();
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("todos")
     .select("todos")
     .eq("user_id", userId)
     .eq("date", date)
     .maybeSingle();
+  if (error) throw error;
   if (!data) return;
   const updated = (data.todos as TodoItem[]).map((t) =>
     t.id === todoId ? { ...t, completed } : t
@@ -77,12 +81,13 @@ export async function deleteTodoFromRow(
   todoId: string
 ): Promise<void> {
   const supabase = createClient();
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("todos")
     .select("todos")
     .eq("user_id", userId)
     .eq("date", date)
     .maybeSingle();
+  if (error) throw error;
   if (!data) return;
   const updated = (data.todos as TodoItem[]).filter((t) => t.id !== todoId);
   await upsertTodos(userId, date, updated);
@@ -90,10 +95,11 @@ export async function deleteTodoFromRow(
 
 export async function upsertTodos(userId: string, date: string, todos: TodoItem[]): Promise<void> {
   const supabase = createClient();
-  await supabase
+  const { error } = await supabase
     .from("todos")
     .upsert(
       { user_id: userId, date, todos: todos as unknown as Json },
       { onConflict: "user_id,date" }
     );
+  if (error) throw error;
 }

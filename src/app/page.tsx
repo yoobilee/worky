@@ -162,6 +162,7 @@ export default function HomePage() {
   const [showMore, setShowMore] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [eventsError, setEventsError] = useState(false);
+  const [todosError, setTodosError] = useState(false);
   const [leaveData,      setLeaveData]      = useState<(LeaveResult & { used: number }) | null>(null);
   const [dataLoaded,     setDataLoaded]     = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -209,14 +210,18 @@ export default function HomePage() {
     supabase.auth.getUser().then(async ({ data }) => {
       const uid = data.user?.id;
       if (!uid) { setLoadError(true); return; }
-      const [dbStats, eventRows, todayTodos, dbSettings, dbClients] = await Promise.all([
+      const [dbStats, eventRows, todoRows, dbSettings, dbClients] = await Promise.all([
         getStats(uid),
         // 일정 조회만 실패하면 나머지는 그대로 보여 준다. null은 "일정 없음"이 아니라 조회 실패다.
         getUpcomingEvents(uid, todayStr, 500).catch((error) => {
           console.error("홈 일정 조회 실패:", error);
           return null;
         }),
-        getTodos(uid, todayStr),
+        // 할 일도 마찬가지로 null은 "할 일 없음"이 아니라 조회 실패다.
+        getTodos(uid, todayStr).catch((error) => {
+          console.error("홈 할 일 조회 실패:", error);
+          return null;
+        }),
         getSettings(uid),
         getClients(uid),
       ]);
@@ -241,6 +246,8 @@ export default function HomePage() {
         .slice(0, 3)
         .map(e => ({ id: e.id, date: e.date, title: e.title, time: e.time, location: e.location } as CalendarEvent));
       setUpcomingEvents(upcoming);
+      setTodosError(todoRows === null);
+      const todayTodos = todoRows ?? [];
       if (todayTodos.length > 0) setTodos(todayTodos.map(t => ({ id: t.id, text: t.text, completed: t.completed })));
 
       // 오늘 일정 요약 + 가장 가까운 임박 일정 계산
@@ -349,7 +356,7 @@ export default function HomePage() {
       <div className="wk-eyebrow"><span>{t("wk_today")}</span><span aria-hidden="true">/</span><span>{dateStr}</span></div>
       <h2 id="worky-greeting">{greeting || t("wk_start")}</h2>
       <div className="wk-home-meta">
-        {dataLoaded && <span>{total === 0 ? t("home_todos_empty") : remaining.length === 0 ? t("home_todos_all_done") : tFormat(t("home_todos_left"), { n: remaining.length })}</span>}
+        {dataLoaded && !todosError && <span>{total === 0 ? t("home_todos_empty") : remaining.length === 0 ? t("home_todos_all_done") : tFormat(t("home_todos_left"), { n: remaining.length })}</span>}
         <span className="flex items-center gap-2"><IconClock size={14} aria-hidden="true" />{time}</span>
         {geoStatus === "ok" && weather && WeatherIcon && <span className="flex items-center gap-2"><WeatherIcon className="w-4 h-4" />{locationName} {weather.temp}°C · {t(weather.labelKey)}</span>}
       </div>
@@ -377,7 +384,7 @@ export default function HomePage() {
       <section className="wk-work-panel" aria-labelledby="worky-tasks">
         <div className="wk-section-heading"><h3 id="worky-tasks">{t("wk_tasks")}</h3><Link className="wk-text-link" href="/todo">{t("view_all")}<IconArrowRight className="wk-link-arrow" size={14} aria-hidden="true" /></Link></div>
         {total > 0 && <div className="wk-progress"><progress max={total} value={completed} aria-label={t("todo_progress")} /><span>{tFormat(t("wk_task_summary"), { total, done: completed })}</span></div>}
-        {remaining.length > 0 ? <ul className="wk-work-list">{remaining.slice(0, 3).map(todo => <li key={todo.id} className="wk-work-row">
+        {todosError ? <div className="wk-empty"><p role="alert" className="wk-error">{t("todo_load_error")}</p></div> : remaining.length > 0 ? <ul className="wk-work-list">{remaining.slice(0, 3).map(todo => <li key={todo.id} className="wk-work-row">
           <IconCircle size={16} className="wk-task-icon" aria-hidden="true" /><Link href="/todo">{todo.text}</Link>
         </li>)}</ul> : <div className="wk-empty"><p>{t(total > 0 ? "wk_all_done" : "wk_no_tasks")}</p><Link href="/todo" className="wk-text-link">{t("wk_add_task")}<IconArrowRight className="wk-link-arrow" size={14} aria-hidden="true" /></Link></div>}
       </section>
