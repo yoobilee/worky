@@ -12,8 +12,9 @@ import { workspaceRoutes } from "@/lib/workspaceNavigation";
 import { getThisWeekStats, type FeatureKey } from "@/lib/usageStats";
 import { type CalendarEvent } from "@/lib/calendarStorage";
 import { createClient } from "@/lib/supabase/client";
+import { toLocalDateKey } from "@/lib/dateKey";
 import { getStats } from "@/lib/db/usage_stats";
-import { getEventQueryStartDate, getUpcomingEvents } from "@/lib/db/calendar";
+import { getUpcomingEvents } from "@/lib/db/calendar";
 import { getTodos } from "@/lib/db/todos";
 import { getSettings, type CustomGreeting } from "@/lib/db/settings";
 import { calcAnnualLeave, type LeaveStandard, type EmploymentType, type LeaveResult } from "@/lib/leave";
@@ -160,6 +161,7 @@ export default function HomePage() {
   const { menuSettings, menuOrder, recentRoutes } = useWorkspace();
   const [showMore, setShowMore] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [eventsError, setEventsError] = useState(false);
   const [leaveData,      setLeaveData]      = useState<(LeaveResult & { used: number }) | null>(null);
   const [dataLoaded,     setDataLoaded]     = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -200,16 +202,20 @@ export default function HomePage() {
 
   useEffect(() => {
     setWeekStats(getThisWeekStats());
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = toLocalDateKey();
 
     // Supabase에서 최신 데이터 비동기 로드
     const supabase = createClient();
     supabase.auth.getUser().then(async ({ data }) => {
       const uid = data.user?.id;
       if (!uid) { setLoadError(true); return; }
-      const [dbStats, dbEvents, todayTodos, dbSettings, dbClients] = await Promise.all([
+      const [dbStats, eventRows, todayTodos, dbSettings, dbClients] = await Promise.all([
         getStats(uid),
-        getUpcomingEvents(uid, getEventQueryStartDate(), 500),
+        // 일정 조회만 실패하면 나머지는 그대로 보여 준다. null은 "일정 없음"이 아니라 조회 실패다.
+        getUpcomingEvents(uid, todayStr, 500).catch((error) => {
+          console.error("홈 일정 조회 실패:", error);
+          return null;
+        }),
         getTodos(uid, todayStr),
         getSettings(uid),
         getClients(uid),
@@ -228,6 +234,8 @@ export default function HomePage() {
         setLeaveData({ ...result, used: dbSettings?.used_leaves ?? 0 });
       }
       setWeekStats(dbStats as Partial<Record<FeatureKey, number>>);
+      setEventsError(eventRows === null);
+      const dbEvents = eventRows ?? [];
       const upcoming = dbEvents
         .filter(e => e.date >= todayStr)
         .slice(0, 3)
@@ -264,11 +272,14 @@ export default function HomePage() {
       }
 
       // 하루 한 번 브라우저 알림 (일정 + 거래처 D-day)
-      runDailyNotificationChecks(
-        dbEvents.map(e => ({ date: e.date, title: e.title })),
-        dbClients.map(c => ({ name: c.name, contract_start: c.contract_start, contract_days: c.contract_days })),
-        uid
-      );
+      // 일정 조회에 실패하면 오늘 확인한 것으로 기록하지 않고 다음 접속에서 다시 확인한다.
+      if (eventRows !== null) {
+        runDailyNotificationChecks(
+          dbEvents.map(e => ({ date: e.date, title: e.title })),
+          dbClients.map(c => ({ name: c.name, contract_start: c.contract_start, contract_days: c.contract_days })),
+          uid
+        );
+      }
 
       setDataLoaded(true);
 
@@ -358,7 +369,7 @@ export default function HomePage() {
     {dataLoaded && <div className="wk-work-grid wk-section">
       <section className="wk-work-panel" aria-labelledby="worky-schedule">
         <div className="wk-section-heading"><h3 id="worky-schedule">{t("wk_schedule")}</h3><Link className="wk-text-link" href="/calendar">{t("view_all")}<IconArrowRight className="wk-link-arrow" size={14} aria-hidden="true" /></Link></div>
-        {upcomingEvents.length > 0 ? <ol className="wk-work-list">{upcomingEvents.map(event => <li key={event.id} className="wk-work-row">
+        {eventsError ? <div className="wk-empty"><p role="alert" className="wk-error">{t("wk_events_load_error")}</p></div> : upcomingEvents.length > 0 ? <ol className="wk-work-list">{upcomingEvents.map(event => <li key={event.id} className="wk-work-row">
           <span className="wk-work-time">{event.time || t("wk_all_day")}</span>
           <Link href="/calendar"><span>{event.title}</span><p>{event.date}{event.location ? " · " + event.location : ""}</p></Link>
         </li>)}</ol> : <div className="wk-empty"><p>{t("wk_no_events")}</p><Link href="/calendar" className="wk-text-link">{t("add_event")}<IconArrowRight className="wk-link-arrow" size={14} aria-hidden="true" /></Link></div>}

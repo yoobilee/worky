@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { getUpcomingEventsMock, getPastEventsMock } = vi.hoisted(() => ({
   getUpcomingEventsMock: vi.fn(),
@@ -6,7 +6,6 @@ const { getUpcomingEventsMock, getPastEventsMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("./calendar", () => ({
-  getEventQueryStartDate: () => "2026-12-30",
   getUpcomingEvents: getUpcomingEventsMock,
   getPastEvents: getPastEventsMock,
 }));
@@ -21,6 +20,21 @@ describe("Q&A calendar context", () => {
   beforeEach(() => {
     getUpcomingEventsMock.mockReset();
     getPastEventsMock.mockReset();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 30, 3, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(["upcoming", "past"])("%s 조회만 실패해도 일부 데이터를 반환하지 않고 실패한다", async (side) => {
+    const failure = { message: "forced read failure" };
+    getUpcomingEventsMock.mockResolvedValue([{ date: "2026-12-30" }]);
+    getPastEventsMock.mockResolvedValue([{ date: "2026-12-29" }]);
+    (side === "past" ? getPastEventsMock : getUpcomingEventsMock).mockRejectedValue(failure);
+
+    await expect(fetchWorkData("user-1", ["calendar_events"])).rejects.toBe(failure);
   });
 
   // 조회 결과와 같은 순서로 만든다: 과거는 최근 순, 예정은 가까운 순.
