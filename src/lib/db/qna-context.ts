@@ -14,10 +14,15 @@ export async function fetchWorkData(userId: string, tables: string[]): Promise<s
   if (tables.includes("calendar_events")) {
     const today = getEventQueryStartDate();
     const [upcoming, past] = await Promise.all([
-      getUpcomingEvents(userId, today, 400),
-      getPastEvents(userId, today, 100),
+      getUpcomingEvents(userId, today, 500),
+      getPastEvents(userId, today, 500),
     ]);
-    result.calendar_events = [...past.reverse(), ...upcoming];
+    // 합쳐서 최대 500건. 과거는 최소 100건을 확보하고, 예정이 적으면 남는 몫을 더 쓴다.
+    const pastCount = Math.min(past.length, Math.max(100, 500 - upcoming.length));
+    result.calendar_events = [
+      ...past.slice(0, pastCount).reverse(),
+      ...upcoming.slice(0, 500 - pastCount),
+    ];
   }
 
   if (tables.includes("todos")) {
