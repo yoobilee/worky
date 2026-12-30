@@ -437,6 +437,7 @@ export default function CalendarComponent() {
   const [formRepeat,      setFormRepeat]      = useState<RepeatType>("none");
   const [formRepeatEnd,   setFormRepeatEnd]   = useState("");
   const [hydrated,        setHydrated]        = useState(false);
+  const [loadError,       setLoadError]       = useState(false);
   const [userId,          setUserId]          = useState<string | null>(null);
   const [editingId,       setEditingId]       = useState<string | null>(null);
   const [editDate,        setEditDate]        = useState("");
@@ -468,11 +469,17 @@ export default function CalendarComponent() {
     getEventsInRange(userId, startDate, endDate).then((rows) => {
       // 월을 빠르게 넘기면 이전 달 응답이 늦게 도착할 수 있다.
       if (ignore) return;
+      setLoadError(false);
       setEvents(rows.map((r) => ({
         id: r.id, date: r.date, title: r.title,
         time: r.time ?? undefined, location: r.location ?? undefined,
         location_url: r.location_url ?? undefined,
       })));
+    }).catch((error) => {
+      if (ignore) return;
+      console.error("캘린더 일정 조회 실패:", error);
+      setEvents([]);
+      setLoadError(true);
     });
     return () => { ignore = true; };
   }, [year, month, userId]);
@@ -630,7 +637,7 @@ export default function CalendarComponent() {
       {/* 일정 목록 */}
       <div className="flex-1 overflow-y-auto min-h-0">
         {selectedEvents.length === 0 ? (
-          <p className="text-sm text-slate-500 dark:text-zinc-400 mb-4">{t("no_events_msg")}</p>
+          !loadError && <p className="text-sm text-slate-500 dark:text-zinc-400 mb-4">{t("no_events_msg")}</p>
         ) : (
           <div className="space-y-2 mb-4">
             {selectedEvents.map(ev => (
@@ -812,6 +819,12 @@ export default function CalendarComponent() {
               <IconChevronRight className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
             </button>
           </div>
+
+          {loadError && (
+            <div role="alert" className="mb-4 px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 text-sm">
+              {t("cal_load_error")}
+            </div>
+          )}
 
           {/* 요일 헤더 */}
           <div className="grid grid-cols-7 mb-1">

@@ -10,7 +10,7 @@ vi.mock("@/lib/supabase/client", () => ({
 
 import {
   deleteEvent,
-  getEventQueryStartDate,
+  getEventsInRange,
   getPastEvents,
   getUpcomingEvents,
   updateEvent,
@@ -40,6 +40,7 @@ function mockReadResult(result: { data: unknown; error: unknown }) {
     eq: vi.fn(),
     gte: vi.fn(),
     lt: vi.fn(),
+    lte: vi.fn(),
     order: vi.fn(),
     limit: vi.fn().mockResolvedValue(result),
   };
@@ -47,7 +48,9 @@ function mockReadResult(result: { data: unknown; error: unknown }) {
   query.eq.mockReturnValue(query);
   query.gte.mockReturnValue(query);
   query.lt.mockReturnValue(query);
-  query.order.mockReturnValue(query);
+  query.lte.mockReturnValue(query);
+  // getEventsInRange는 order()가 마지막 호출이라 반환값을 바로 await할 수 있어야 한다.
+  query.order.mockReturnValue(Object.assign(Promise.resolve(result), query));
   createClientMock.mockReturnValue({
     from: vi.fn().mockReturnValue(query),
   });
@@ -134,17 +137,14 @@ describe("calendar event reads", () => {
     expect(query.limit).toHaveBeenCalledWith(100);
   });
 
-  it("조회 시작일은 로컬 날짜와 UTC 날짜 중 이른 쪽이다", () => {
-    // 테스트 실행 환경의 시간대와 무관하도록 로컬 날짜 값을 직접 지정한다.
-    const at = (localDay: number, utc: string) => ({
-      getFullYear: () => 2026,
-      getMonth: () => 11,
-      getDate: () => localDay,
-      toISOString: () => utc,
-    }) as Date;
+  it.each([
+    ["getUpcomingEvents", () => getUpcomingEvents("user-1", "2026-12-30", 500)],
+    ["getPastEvents", () => getPastEvents("user-1", "2026-12-30", 500)],
+    ["getEventsInRange", () => getEventsInRange("user-1", "2026-12-01", "2026-12-31")],
+  ])("%s는 조회 오류를 빈 목록으로 바꾸지 않고 던진다", async (_name, read) => {
+    const databaseError = { message: "forced read failure" };
+    mockReadResult({ data: null, error: databaseError });
 
-    expect(getEventQueryStartDate(at(30, "2026-12-29T23:00:00.000Z"))).toBe("2026-12-29");
-    expect(getEventQueryStartDate(at(29, "2026-12-30T04:00:00.000Z"))).toBe("2026-12-29");
-    expect(getEventQueryStartDate(at(30, "2026-12-30T12:00:00.000Z"))).toBe("2026-12-30");
+    await expect(read()).rejects.toBe(databaseError);
   });
 });
