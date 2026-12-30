@@ -464,13 +464,17 @@ export default function CalendarComponent() {
     const startDate = toKey(year, month, 1);
     const lastDay   = new Date(year, month + 1, 0).getDate();
     const endDate   = toKey(year, month, lastDay);
+    let ignore = false;
     getEventsInRange(userId, startDate, endDate).then((rows) => {
+      // 월을 빠르게 넘기면 이전 달 응답이 늦게 도착할 수 있다.
+      if (ignore) return;
       setEvents(rows.map((r) => ({
         id: r.id, date: r.date, title: r.title,
         time: r.time ?? undefined, location: r.location ?? undefined,
         location_url: r.location_url ?? undefined,
       })));
     });
+    return () => { ignore = true; };
   }, [year, month, userId]);
 
   useEffect(() => {

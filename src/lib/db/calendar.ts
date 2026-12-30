@@ -26,14 +26,36 @@ function requireMutationRow<T>(
   return data;
 }
 
-export async function getEvents(userId: string): Promise<DbEvent[]> {
+// 로컬 날짜와 UTC 날짜 중 이른 쪽. 화면과 알림이 서로 다른 기준의 "오늘"을 써도 누락되지 않게 한다.
+export function getEventQueryStartDate(now: Date = new Date()): string {
+  const local = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const utc = now.toISOString().slice(0, 10);
+  return local < utc ? local : utc;
+}
+
+// fromDate를 포함해 가까운 순(날짜 오름차순)으로 조회한다.
+export async function getUpcomingEvents(userId: string, fromDate: string, limit: number): Promise<DbEvent[]> {
   const supabase = createClient();
   const { data } = await supabase
     .from("calendar_events")
     .select(READ_COLS)
     .eq("user_id", userId)
+    .gte("date", fromDate)
     .order("date")
-    .limit(500);
+    .limit(limit);
+  return (data ?? []) as DbEvent[];
+}
+
+// beforeDate 이전 일정을 최근 순(날짜 내림차순)으로 조회한다.
+export async function getPastEvents(userId: string, beforeDate: string, limit: number): Promise<DbEvent[]> {
+  const supabase = createClient();
+  const { data } = await supabase
+    .from("calendar_events")
+    .select(READ_COLS)
+    .eq("user_id", userId)
+    .lt("date", beforeDate)
+    .order("date", { ascending: false })
+    .limit(limit);
   return (data ?? []) as DbEvent[];
 }
 
