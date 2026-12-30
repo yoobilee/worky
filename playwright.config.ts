@@ -9,7 +9,8 @@ export default defineConfig({
   testDir: "./tests/e2e",
   testIgnore: "**/*-crud.spec.ts",
   timeout: 60_000,
-  workers: isCI ? 1 : undefined,
+  // CI는 파일 단위 병렬만 사용한다(fullyParallel은 켜지 않는다).
+  workers: isCI ? 2 : undefined,
   reporter: isCI ? "line" : "html",
   use: {
     baseURL: "http://127.0.0.1:3000",
@@ -22,7 +23,8 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: "npm run dev -- --hostname 127.0.0.1 --port 3000",
+    // CI에서는 `npm run build`를 먼저 끝내야 한다.
+    command: `npm run ${isCI ? "start" : "dev"} -- --hostname 127.0.0.1 --port 3000`,
     url: "http://127.0.0.1:3000/login",
     reuseExistingServer: !isCI,
     timeout: 120_000,

@@ -323,6 +323,8 @@ PR이 열리면 Build Check와 E2E Check가 실행됩니다. [OpenAI Codex](http
 
 PR의 Build Check는 단위 테스트와 `npm run build`를 실행합니다. E2E Check의 필수 CRUD 작업은 공유 DB의 일정·거래처·할 일·설정 검증과 Docker 기반 격리 Supabase 메모 검증을 모두 수행합니다. 메모 검증에는 공유 DB 자격 증명을 전달하지 않으며 모든 마이그레이션을 적용한 일회용 DB와 Auth 계정을 사용합니다. 어느 단계든 실패하면 필수 작업이 실패합니다. 로그인 CRUD E2E는 사용자 access token을 REST 요청에 함께 전달하며, 테스트가 만든 데이터는 각 시나리오 종료 시 정리합니다. 할 일 테스트는 기존 항목이 자동 이월되지 않도록 브라우저 날짜를 기존 데이터보다 이전의 격리된 날짜로 고정하고, 테스트가 만든 항목만 배열에서 제거합니다(앱과 동일하게 빈 날짜 행은 유지). 일반 Playwright 설정은 테스트 계정 비밀값이 필요한 `*-crud.spec.ts`를 제외합니다.
 
+게스트 E2E는 CI에서 `npm run build` 뒤 `next start`로 띄운 앱을 worker 2개(파일 단위 병렬)로 검사합니다. 로컬에서는 개발 서버를 사용합니다. CI와 같은 조건으로 실행하려면 3000 포트를 비운 상태에서 `npm run build` 후 `CI=1` 환경 변수를 설정해 `npx playwright test`를 실행합니다. CRUD 설정은 개발 서버와 직렬 실행을 유지합니다.
+
 <br/>
 
 ## 트러블슈팅 & 배운 점
