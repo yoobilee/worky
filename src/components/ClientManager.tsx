@@ -243,7 +243,8 @@ export default function ClientManager() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [revealingPhoneId, setRevealingPhoneId] = useState<string | null>(null);
   const [revealingCompanyPhoneId, setRevealingCompanyPhoneId] = useState<string | null>(null);
-  const [savedCustomKeys, setSavedCustomKeys] = useState<string[]>([]);
+  // null은 설정을 아직 불러오지 못한 상태다. 빈 목록으로 다루면 저장할 때 기존 항목을 덮어쓴다.
+  const [savedCustomKeys, setSavedCustomKeys] = useState<string[] | null>(null);
   const [revealedCustomFields, setRevealedCustomFields] = useState<Set<string>>(new Set());
   const [customPopover, setCustomPopover] = useState<{ id: string; x: number; y: number } | null>(null);
   const [focusedCustomKeyIdx, setFocusedCustomKeyIdx] = useState<number | null>(null);
@@ -352,8 +353,12 @@ export default function ClientManager() {
           localStorage.setItem(RESET_DATE_KEY, today);
         }
         setClients(rows.map(dbToClient));
-        const settings = await getSettings(uid);
-        if (settings?.custom_field_keys) setSavedCustomKeys(settings.custom_field_keys);
+        try {
+          const settings = await getSettings(uid, { throwOnError: true });
+          setSavedCustomKeys(settings?.custom_field_keys ?? []);
+        } catch (error) {
+          console.error("거래처 설정 조회 실패:", error);
+        }
       }
       const savedView = localStorage.getItem(VIEW_MODE_KEY);
       if (savedView === "grid" || savedView === "list") setViewMode(savedView);
@@ -580,6 +585,17 @@ export default function ClientManager() {
     setForm((f) => ({ ...f, tags: [...f.tags, tag], tagInput: "" }));
   };
 
+  const rememberCustomKeys = async (uid: string, keys: string[]) => {
+    if (keys.length === 0) return;
+    const saved = savedCustomKeys
+      ?? (await getSettings(uid, { throwOnError: true }))?.custom_field_keys
+      ?? [];
+    const newKeys = keys.filter((key) => !saved.includes(key));
+    const updatedKeys = [...saved, ...newKeys];
+    setSavedCustomKeys(updatedKeys);
+    if (newKeys.length > 0) await upsertSettings(uid, { custom_field_keys: updatedKeys });
+  };
+
   const handleSave = async () => {
     if (!form.name.trim() || !userId) return;
     const unitMultiplier = contractDaysUnitMultiplier;
@@ -603,14 +619,9 @@ export default function ClientManager() {
         .filter((f) => f.key),
     };
 
-    const newKeys = base.customFields
-      .map((f) => f.key)
-      .filter((key) => !savedCustomKeys.includes(key));
-    if (newKeys.length > 0) {
-      const updatedKeys = [...savedCustomKeys, ...newKeys];
-      setSavedCustomKeys(updatedKeys);
-      upsertSettings(userId, { custom_field_keys: updatedKeys }).catch(() => { toast.error(t("toast_settings_fail")); });
-    }
+    // 거래처 저장을 막지 않도록 기다리지 않는다.
+    rememberCustomKeys(userId, base.customFields.map((f) => f.key))
+      .catch(() => { toast.error(t("toast_settings_fail")); });
 
     if (editingId) {
       const existing = clients.find((c) => c.id === editingId);
@@ -1387,7 +1398,7 @@ export default function ClientManager() {
                         placeholder={t("ph_custom_key")}
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm text-slate-800 dark:text-zinc-100 placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#6C63FF]/40 transition"
                       />
-                      {focusedCustomKeyIdx === idx && savedCustomKeys.length > 0 && (
+                      {focusedCustomKeyIdx === idx && savedCustomKeys && savedCustomKeys.length > 0 && (
                         <div className="absolute z-10 top-full left-0 mt-1 w-full rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 shadow-lg overflow-hidden">
                           <div className="max-h-40 overflow-y-auto">
                           {savedCustomKeys
