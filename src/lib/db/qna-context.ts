@@ -1,6 +1,6 @@
 import { createClient } from "@/lib/supabase/client";
 import { getClients } from "./clients";
-import { getEvents } from "./calendar";
+import { getEventQueryStartDate, getPastEvents, getUpcomingEvents } from "./calendar";
 import { getMemos } from "./memos";
 import { getGlossary } from "./glossary";
 
@@ -12,7 +12,12 @@ export async function fetchWorkData(userId: string, tables: string[]): Promise<s
   }
 
   if (tables.includes("calendar_events")) {
-    result.calendar_events = await getEvents(userId);
+    const today = getEventQueryStartDate();
+    const [upcoming, past] = await Promise.all([
+      getUpcomingEvents(userId, today, 400),
+      getPastEvents(userId, today, 100),
+    ]);
+    result.calendar_events = [...past.reverse(), ...upcoming];
   }
 
   if (tables.includes("todos")) {

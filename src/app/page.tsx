@@ -13,7 +13,7 @@ import { getThisWeekStats, type FeatureKey } from "@/lib/usageStats";
 import { type CalendarEvent } from "@/lib/calendarStorage";
 import { createClient } from "@/lib/supabase/client";
 import { getStats } from "@/lib/db/usage_stats";
-import { getEvents } from "@/lib/db/calendar";
+import { getEventQueryStartDate, getUpcomingEvents } from "@/lib/db/calendar";
 import { getTodos } from "@/lib/db/todos";
 import { getSettings, type CustomGreeting } from "@/lib/db/settings";
 import { calcAnnualLeave, type LeaveStandard, type EmploymentType, type LeaveResult } from "@/lib/leave";
@@ -209,7 +209,7 @@ export default function HomePage() {
       if (!uid) { setLoadError(true); return; }
       const [dbStats, dbEvents, todayTodos, dbSettings, dbClients] = await Promise.all([
         getStats(uid),
-        getEvents(uid),
+        getUpcomingEvents(uid, getEventQueryStartDate(), 500),
         getTodos(uid, todayStr),
         getSettings(uid),
         getClients(uid),
