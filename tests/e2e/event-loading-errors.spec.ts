@@ -124,7 +124,10 @@ test("Q&A는 과거 일정 조회만 실패해도 답변하지 않고 실패를 
     const past = new URL(route.request().url()).searchParams.getAll("date").some(value => value.startsWith("lt."));
     return route.fulfill(past ? failure : { json: [{ id: "next", date: "2026-09-28", title: "예정 일정" }] });
   });
+  // 사용자 ID를 읽기 전에 보내면 데이터 조회를 건너뛰므로(#195) Q&A의 인증 응답을 기다린다.
+  const userLoaded = page.waitForResponse("**/auth/v1/user");
   await page.locator('.wk-rail-nav a[href="/qa"]').click();
+  await (await userLoaded).finished();
   await expect(page).toHaveURL(/\/qa$/);
 
   const input = page.locator("textarea");
